@@ -69,13 +69,85 @@ restack or unchanged resubmission does not reacquire relations or settings.
    `scripts/submit_draft_stack.py plan`. Review its content-addressed private
    plan. Git operations use the host-compatible configuration profile by
    default, keeping the host's global/system config, credential providers, and
-   normal command path available. Set
+   normal command path available. Both profiles point `core.hooksPath` at an
+   empty directory (aside from the default-profile `rev-parse --git-path hooks`
+   lookup) and switch Git hooks off per event (`hook.<event>.enabled=false`,
+   aside from the control run in the isolated scratch probe) for every Git and
+   Graphite command the tool runs.
+   The empty directory keeps hook files out, and the switch keeps out a hook
+   defined in Git configuration. This tool does not run hooks in this
+   repository, upload Git LFS files, or check where Git LFS would send them.
+   When a publication depends on a `pre-push` check, run the check by hand on
+   the exact commits being published, and execute the plan only if it passes.
+   If it fails, do not publish. Running a check by hand never covers a Git LFS
+   upload. When the hook itself has to run, stop and ask the operator how to go
+   on, unless their instruction already says how. This rule applies in three
+   cases: when the check cannot be run by hand; when the commits add or change
+   Git LFS files, or you cannot tell; and when the tool refuses because the
+   repository's configuration defines a hook. It holds for branches and stacks
+   alike, and for a branch that this tool has already pushed.
+   The tool stops when Git does not report the empty directory among the
+   configuration it read for a command. The default profile loads
+   global/system config, and a hook defined there has only the switch to keep
+   it out: the tool first tries the switch for that hook's events in a scratch
+   repository that loads no global/system config, and stops when the installed
+   Git is not shown to honor it, or when such a hook has no event, has a
+   valueless `event` or `command` declaration, names an event the tool does
+   not switch off, or is named like an event (matched case-insensitively).
+   Both profiles also stop before probing when repository or worktree
+   configuration, or (in the default profile) global/system configuration and
+   files it includes, sets any key other than `enabled` or `jobs` under a
+   switched-off event's name (matched case-insensitively, such as
+   `hook.<event>.parallel`, including valueless declarations), because Git can
+   treat that name as a hook friendly-name and ignore the per-event switch, or
+   declares any three-part `hook.<name>.<key>` with no value (whatever the key
+   or letter case, including `enabled` and `jobs` under an event's name, with
+   or without a command); other hook names with `.parallel` stay allowed only
+   when the key has a value.
+   These settings reach the commands the tool starts in this repository. They
+   do not reach the repository that receives a push, which runs its own Git
+   process. That repository may run hooks of its own in both profiles, and in
+   the default profile it may also run hooks from global/system config.
+   `plan` and `execute` print one `notice:` line on standard error once their
+   first Git configuration check passes, naming each hook left out in this
+   repository, and print none when request or plan validation fails before Git
+   runs or when the tool refuses a repository for its Git configuration. The
+   line names every executable hook file in the hooks directory Git would use,
+   and every hook defined in Git configuration, for any event the tool switches
+   off, whether or not the run reaches that event. A hook defined in
+   configuration is left out of the line when the configuration already
+   switches it or its event off. An executable hook file is still named when
+   the configuration switches its event off. The notice is built from file
+   names, file modes, configuration key names, and the event and enabled values
+   of configured hooks. Building the notice never runs a hook, never opens a
+   hook file, and never prints a hook file or a hook command. `plan` records
+   the skipped `pre-push` hooks in its top-level `skipped_pre_push_hooks` list
+   using the same names as the notice, and stops when the hooks cannot be
+   listed. Hooks for other events stay in the notice only, and neither the
+   notice nor the plan ever includes a hook file or a hook command. Relay the
+   notice to the user.
+   `execute` refuses a plan from before this field. It rebuilds the plan and
+   lists the skipped `pre-push` hooks again just before starting `gt submit`.
+   If the list differs or cannot be made, `execute` stops without submitting or
+   writing a handoff; make and review a new plan. `execute` still cannot see a
+   listed hook file whose content changes after planning, a listed configured
+   hook whose command changes after the plan is rebuilt, or a hook added after
+   the last check. Because `execute` prints its notice once after its first
+   configuration check, a hook added after the last check does not appear in
+   the notice at all.
+   When `plan` lists a `pre-push` hook in `skipped_pre_push_hooks` and names it
+   in the notice, find out before running `execute` whether the push depends on
+   that hook as a check, and whether the hook itself has to run. Then follow
+   the rules earlier in this step.
+   The hardened profile does not load global/system config, so it does not list
+   a hook defined only there. `repair` prints no notice. Set
    `MERGECRAFT_GIT_CONFIG_PROFILE=hardened` for the explicit closed profile;
    it masks global/system config, uses a fixed trusted command path, disables
-   implicit commit/tag/push signing, and rejects executable local/worktree
-   configuration (including signing programs). Both profiles reject unsafe
-   repository/worktree configuration, unsafe includes, and unsupported remotes
-   without printing their values. The
+   implicit commit/tag/push signing, and, in `plan` and `execute`, rejects
+   executable local/worktree configuration (including signing programs). In
+   both profiles, `plan` and `execute` reject unsafe repository/worktree
+   configuration, unsafe includes, and unsupported remotes without printing
+   their values. The
    plan binds the clean worktree, current branch, local base/head OIDs, the exact
    current-to-trunk chain and revisions from validated read-only Graphite
    metadata, Graphite 1.8.6's target repository, and the selected remote's exact
@@ -83,7 +155,8 @@ restack or unchanged resubmission does not reacquire relations or settings.
    binds the selected Git configuration profile and effective configuration
    digest so a plan cannot be executed under a different profile, along with
    diagnostic Graphite log/trunk hashes, candidate inputs, existing PR
-   preimages, and each entry's mandatory `review_mode`, `review_bundle`
+   preimages, skipped `pre-push` hooks, and each entry's mandatory
+   `review_mode`, `review_bundle`
    (absolute only for `required`, otherwise null), and sorted explicit
    `selected_specialists`. Stop if the typed mutation inventory differs from
    the reviewed bottom-to-top request, the version or metadata schema is

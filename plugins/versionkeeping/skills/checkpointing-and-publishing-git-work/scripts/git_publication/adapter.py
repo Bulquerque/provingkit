@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
@@ -64,6 +65,39 @@ TRUSTED_SYSTEM_EXECUTABLES = {
     "ssh": Path("/usr/bin/ssh"),
 }
 TRUSTED_COMMAND_PATH = "/usr/bin:/bin"
+DISABLED_HOOK_EVENTS = (
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "receive-report",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+)
+DISABLED_HOOK_EVENT_SET = frozenset(DISABLED_HOOK_EVENTS)
+HOOK_EVENT_CONFIG_KEYS = frozenset(("enabled", "jobs"))
 MACOS_CREDENTIAL_HELPER = "git-credential-osxkeychain"
 MACOS_CODESIGN = Path("/usr/bin/codesign")
 MACOS_CREDENTIAL_REQUIREMENT = (
@@ -815,6 +849,28 @@ def _credential_helper_config(path: str) -> str:
     return re.sub(r"([\t ()])", r"\\\1", Path(path).as_posix())
 
 
+def _is_hook_setting_key(key: str) -> bool:
+    normalized = key.lower()
+    if not normalized.startswith("hook."):
+        return False
+    _name, separator, variable = normalized[len("hook.") :].rpartition(".")
+    return bool(separator and variable)
+
+
+def _unsafe_hook_event_config_class(key: str) -> str | None:
+    normalized = key.lower()
+    if not normalized.startswith("hook."):
+        return None
+    name, separator, variable = normalized[len("hook.") :].rpartition(".")
+    if (
+        separator
+        and name in DISABLED_HOOK_EVENT_SET
+        and variable not in HOOK_EVENT_CONFIG_KEYS
+    ):
+        return "hook.<event>.*"
+    return None
+
+
 def _unsafe_git_config_class(key: str) -> str | None:
     normalized = key.lower()
     exact = {
@@ -835,36 +891,41 @@ def _unsafe_git_config_class(key: str) -> str | None:
         return exact[normalized]
     if normalized.startswith("include.") or normalized.startswith("includeif."):
         return "include*.path"
-    if re.fullmatch(r"protocol(?:\.[^.]+)?\.allow", normalized):
+    if re.fullmatch(r"protocol(?:\..*)?\.allow", normalized, re.DOTALL):
         return "protocol.*.allow"
-    if re.fullmatch(r"filter\..+\.(?:clean|smudge|process)", normalized):
+    if re.fullmatch(r"filter\..*\.(?:clean|smudge|process)", normalized, re.DOTALL):
         return "filter.*.(clean|smudge|process)"
-    if re.fullmatch(r"hook\..+\.command", normalized):
+    if re.fullmatch(r"hook\..*\.command", normalized, re.DOTALL):
         return "hook.*.command"
-    if re.fullmatch(r"gpg\..+\.program", normalized):
+    hook_event_class = _unsafe_hook_event_config_class(normalized)
+    if hook_event_class is not None:
+        return hook_event_class
+    if re.fullmatch(r"gpg\..*\.program", normalized, re.DOTALL):
         return "gpg.*.program"
-    if re.fullmatch(r"credential(?:\..+)?\.helper", normalized):
+    if re.fullmatch(r"credential(?:\..*)?\.helper", normalized, re.DOTALL):
         return "credential.*.helper"
-    if re.fullmatch(r"diff\..+\.(?:command|textconv)", normalized):
+    if re.fullmatch(r"diff\..*\.(?:command|textconv)", normalized, re.DOTALL):
         return "diff.*.(command|textconv)"
-    if re.fullmatch(r"difftool\..+\.cmd", normalized):
+    if re.fullmatch(r"difftool\..*\.cmd", normalized, re.DOTALL):
         return "difftool.*.cmd"
-    if re.fullmatch(r"merge\..+\.driver", normalized):
+    if re.fullmatch(r"merge\..*\.driver", normalized, re.DOTALL):
         return "merge.*.driver"
-    if re.fullmatch(r"mergetool\..+\.cmd", normalized):
+    if re.fullmatch(r"mergetool\..*\.cmd", normalized, re.DOTALL):
         return "mergetool.*.cmd"
-    if re.fullmatch(r"remote\..+\.(?:vcs|uploadpack|receivepack)", normalized):
+    if re.fullmatch(
+        r"remote\..*\.(?:vcs|uploadpack|receivepack)", normalized, re.DOTALL
+    ):
         return "remote.*.(vcs|uploadpack|receivepack)"
-    if re.fullmatch(r"url\..+\.(?:insteadof|pushinsteadof)", normalized):
+    if re.fullmatch(r"url\..*\.(?:insteadof|pushinsteadof)", normalized, re.DOTALL):
         return "url.*.(insteadOf|pushInsteadOf)"
-    if re.fullmatch(r"submodule\..+\.update", normalized):
+    if re.fullmatch(r"submodule\..*\.update", normalized, re.DOTALL):
         return "submodule.*.update"
     return None
 
 
 def _unsafe_https_git_config_class(key: str) -> str | None:
     normalized = key.lower()
-    if re.fullmatch(r"credential(?:\..+)?\..+", normalized):
+    if re.fullmatch(r"credential(?:\..+)?\..+", normalized, re.DOTALL):
         return "credential.*"
     if normalized.startswith("http."):
         return "http.*"
@@ -1059,6 +1120,193 @@ def parse_request(raw: Any) -> PublicationRequest:
     )
 
 
+def _parse_git_maybe_bool(value: str | None) -> bool | None:
+    """Return True, False, or None when Git ignores `value` as a boolean.
+
+    In-range `0b` numbers always return True: whether Git parses `0b` depends
+    on its C library, so treating them as on can only over-report a hook.
+    """
+    if value is None:
+        return True
+    if not value.isascii():
+        return None
+    lowered = value.lower()
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"", "false", "no", "off"}:
+        return False
+    match = re.fullmatch(
+        r"[ \t\n\v\f\r]*([+-]?)"
+        r"(0x[0-9a-f]+|0b[01]+|0[0-7]*|[1-9][0-9]{0,9})([kmg]?)",
+        lowered,
+    )
+    if match is None:
+        return None
+    sign, digits, unit = match.groups()
+    base = {"0x": 16, "0b": 2}.get(digits[:2], 8 if digits[0] == "0" else 10)
+    scale = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[unit]
+    number = (-1 if sign == "-" else 1) * int(digits, base) * scale
+    if not -(1 << 31) <= number < (1 << 31):
+        return None
+    return True if base == 2 else (number != 0)
+
+
+def _os_error_reason(error: OSError) -> str:
+    if error.strerror:
+        return error.strerror
+    if error.errno is not None:
+        return os.strerror(error.errno)
+    return type(error).__name__
+
+
+def _is_valid_skipped_pre_push_hooks(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) and bool(item) for item in value)
+        and len(value) == len(set(value))
+    )
+
+
+def _format_skipped_pre_push_hooks_drift_message(
+    added: Sequence[str], removed: Sequence[str]
+) -> str:
+    parts: list[str] = []
+    if added:
+        parts.append("added: " + "; ".join(added))
+    if removed:
+        parts.append("removed: " + "; ".join(removed))
+    if parts:
+        return (
+            "skipped pre-push hooks changed since planning ("
+            + "; ".join(parts)
+            + "); create a new plan"
+        )
+    return "skipped pre-push hooks order changed since planning; create a new plan"
+
+
+def _wrap_skipped_hooks_listing_error(error: Exception) -> PolicyGate:
+    if isinstance(error, PolicyGate):
+        if error.code == "SKIPPED_HOOKS_UNLISTABLE":
+            return error
+        return PolicyGate(
+            "SKIPPED_HOOKS_UNLISTABLE",
+            reason_code=error.code,
+            message=f"cannot list skipped Git hooks: {error.code}",
+        )
+    if isinstance(error, OSError):
+        reason = _os_error_reason(error)
+        return PolicyGate(
+            "SKIPPED_HOOKS_UNLISTABLE",
+            reason=reason,
+            message=f"cannot list skipped Git hooks: {reason}",
+        )
+    return PolicyGate(
+        "SKIPPED_HOOKS_UNLISTABLE",
+        reason=type(error).__name__,
+        message=f"cannot list skipped Git hooks: {type(error).__name__}",
+    )
+
+
+def _skipped_hook_names(
+    entries: list[tuple[str, str, str | None]],
+    hooks_directory: Path | None,
+) -> list[str]:
+    """Name the hooks that the per-event switches keep from running.
+
+    A hook file is found by its name and mode and is never opened. A hook
+    defined in Git configuration is named without its command. `entries` are
+    `(scope, key, value)` configuration entries in the order Git read them.
+    """
+    scopes: dict[str, str] = {}
+    events: dict[str, list[str]] = {}
+    switched_off: dict[str, bool] = {}
+    for scope, key, value in entries:
+        if scope == "command" or not key.lower().startswith("hook."):
+            continue
+        name, separator, variable = key[len("hook.") :].rpartition(".")
+        variable = variable.lower()
+        if not separator:
+            continue
+        if variable == "command":
+            scopes[name] = scope
+        elif variable == "event" and value is not None:
+            if value == "":
+                events[name] = []
+            else:
+                events.setdefault(name, []).append(value)
+        elif variable == "enabled":
+            parsed = _parse_git_maybe_bool(value)
+            if parsed is not None:
+                switched_off[name] = not parsed
+    # The user already switched these events off; that omits only their
+    # configured hooks from the notice.
+    already_off = {
+        name
+        for name, is_off in switched_off.items()
+        if is_off and name in DISABLED_HOOK_EVENTS
+    }
+    hooks_dir: Path | None = None
+    if hooks_directory is not None:
+        try:
+            directory_stat = os.stat(hooks_directory)
+        except (FileNotFoundError, NotADirectoryError):
+            hooks_dir = None
+        except OSError as error:
+            reason = _os_error_reason(error)
+            raise PolicyGate(
+                "SKIPPED_HOOKS_UNLISTABLE",
+                reason=reason,
+                message=(
+                    "cannot list skipped Git hooks: hooks directory could "
+                    f"not be checked ({reason})"
+                ),
+            ) from error
+        else:
+            if stat.S_ISDIR(directory_stat.st_mode):
+                hooks_dir = hooks_directory
+    names: list[str] = []
+    for event in DISABLED_HOOK_EVENTS:
+        for name, scope in scopes.items():
+            if (
+                event in already_off
+                or switched_off.get(name)
+                or event not in events.get(name, ())
+            ):
+                continue
+            label = (
+                scope
+                if scope in {"local", "worktree", "global", "system"}
+                else "other"
+            )
+            names.append(
+                f"{event} (configured hook {json.dumps(name)}, {label} configuration)"
+            )
+        if hooks_dir is None:
+            continue
+        # This tool always keeps hook files out through `core.hooksPath`, and
+        # some Git versions still run the file when its event is switched off,
+        # so an executable hook file is named either way.
+        candidate = hooks_dir / event
+        try:
+            file_stat = os.stat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            reason = _os_error_reason(error)
+            raise PolicyGate(
+                "SKIPPED_HOOKS_UNLISTABLE",
+                event=event,
+                reason=reason,
+                message=(
+                    f"cannot list skipped Git hooks: {event} hook file could "
+                    f"not be checked ({reason})"
+                ),
+            ) from error
+        if stat.S_ISREG(file_stat.st_mode) and os.access(candidate, os.X_OK):
+            names.append(f"{event} (hook file)")
+    return names
+
+
 class GitRepository:
     def __init__(
         self,
@@ -1069,6 +1317,11 @@ class GitRepository:
     ):
         self.path = Path(path)
         self.timeout_seconds = timeout_seconds
+        self._skipped_hooks_reported = False
+        self._skipped_hooks_contexts: set[str | None] = set()
+        self._skipped_hooks_seen: list[str] = []
+        self._skipped_hooks_list_failed = False
+        self._hook_switch_verified: set[tuple[str, str]] = set()
         self.config_profile = (
             config_profile
             if config_profile is not None
@@ -1117,7 +1370,6 @@ class GitRepository:
             prefix="versionkeeping-empty-hooks-"
         )
         self.hooks_path = Path(self._empty_hooks.name).resolve()
-        self._policy_established = False
         self._https_credentials_enabled = False
         self._github_provider: HostExecutable | None = None
         self._github_askpass: HostExecutable | None = None
@@ -1179,17 +1431,51 @@ class GitRepository:
             ("gc.auto", "0"),
             ("maintenance.auto", "false"),
         )
-        if self.config_profile == "hardened":
-            self.env["GIT_CONFIG_COUNT"] = str(len(closed_config))
-            for index, (key, value) in enumerate(closed_config):
-                self.env[f"GIT_CONFIG_KEY_{index}"] = key
-                self.env[f"GIT_CONFIG_VALUE_{index}"] = value
+        hook_disable_config = tuple(
+            (f"hook.{event}.enabled", "false") for event in DISABLED_HOOK_EVENTS
+        )
+        # Both profiles point `core.hooksPath` at the empty directory, so a
+        # hook file stays out without relying on the per-event switch. The
+        # switch is what keeps a hook defined in Git configuration from
+        # running, and `_require_hooks_kept_off` checks both.
+        command_config = (
+            (*closed_config, *hook_disable_config)
+            if self.config_profile == "hardened"
+            else (closed_config[0], *hook_disable_config)
+        )
+        self.env["GIT_CONFIG_COUNT"] = str(len(command_config))
+        for index, (key, value) in enumerate(command_config):
+            self.env[f"GIT_CONFIG_KEY_{index}"] = key
+            self.env[f"GIT_CONFIG_VALUE_{index}"] = value
 
     def _append_command_config(self, key: str, value: str) -> None:
         index = int(self.env["GIT_CONFIG_COUNT"])
         self.env[f"GIT_CONFIG_KEY_{index}"] = key
         self.env[f"GIT_CONFIG_VALUE_{index}"] = value
         self.env["GIT_CONFIG_COUNT"] = str(index + 1)
+
+    @staticmethod
+    def _command_config_pairs(env: dict[str, str]) -> list[tuple[str, str]]:
+        return [
+            (env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"])
+            for index in range(int(env.get("GIT_CONFIG_COUNT", "0")))
+        ]
+
+    @staticmethod
+    def _command_config_environment(
+        env: dict[str, str], pairs: Sequence[tuple[str, str]]
+    ) -> dict[str, str]:
+        replaced = {
+            key: value
+            for key, value in env.items()
+            if key != "GIT_CONFIG_COUNT"
+            and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        replaced["GIT_CONFIG_COUNT"] = str(len(pairs))
+        for index, (key, value) in enumerate(pairs):
+            replaced[f"GIT_CONFIG_KEY_{index}"] = key
+            replaced[f"GIT_CONFIG_VALUE_{index}"] = value
+        return replaced
 
     def _bind_windows_runtime_identity(self, path: Path) -> None:
         resolved = path.resolve(strict=True)
@@ -1238,6 +1524,7 @@ class GitRepository:
         result = self._run_raw(
             ["config", "--null", "--get-regexp", r"^credential(\..*)?\.helper$"],
             check=False,
+            raw_newlines=True,
         )
         if result.returncode not in (0, 1):
             raise PolicyGate("GIT_CONFIGURATION_UNAVAILABLE")
@@ -1279,12 +1566,13 @@ class GitRepository:
                          "http.*" if key.lower().startswith("http.") else
                          "credential.*" if key.lower().startswith("credential.")
                          and not key.lower().endswith(".helper") else
-                         "url.*.rewrite" if re.fullmatch(
-                             r"url\..+\.(?:insteadof|pushinsteadof)", key.lower()) else None),
+                         "url.*.rewrite" if _unsafe_git_config_class(key)
+                         == "url.*.(insteadOf|pushInsteadOf)" else None),
         )
         match = self._run_raw(
             ["config", "--null", "--get-urlmatch", "credential.helper", endpoint],
             check=False,
+            raw_newlines=True,
         )
         if match.returncode != 0 or match.stdout != expected + "\0":
             raise PolicyGate("GITHUB_CREDENTIAL_HELPER_UNSELECTED")
@@ -1430,7 +1718,30 @@ class GitRepository:
         self.close()
 
     def close(self) -> None:
-        self._empty_hooks.cleanup()
+        try:
+            if not self._skipped_hooks_reported and self._skipped_hooks_contexts:
+                self._skipped_hooks_reported = True
+                notice = self._format_skipped_hooks_notice(
+                    None
+                    if self._skipped_hooks_list_failed
+                    else self._merged_skipped_hook_names()
+                )
+                if notice is not None:
+                    print(notice, file=sys.stderr)
+        finally:
+            self._empty_hooks.cleanup()
+
+    @staticmethod
+    def _git_operation_name(args: Sequence[str]) -> str:
+        index = 0
+        while index < len(args):
+            if args[index] == "-c" and index + 1 < len(args):
+                index += 2
+            elif args[index].startswith("--config-env="):
+                index += 1
+            else:
+                return args[index]
+        return "git"
 
     def _run_raw(
         self,
@@ -1439,21 +1750,43 @@ class GitRepository:
         allowed: Sequence[int] = (),
         env_overrides: Optional[Dict[str, str]] = None,
         credential_endpoint: str | None = None,
+        raw_newlines: bool = False,
+        ordinary_hooks_directory: bool = False,
+        on_command_start: Callable[[], None] | None = None,
     ) -> subprocess.CompletedProcess:
         env, credential_config = (self._credential_environment(credential_endpoint)
                                   if credential_endpoint is not None else (self.env.copy(), []))
+        if ordinary_hooks_directory:
+            # Only for asking Git where its hooks directory is: the answer
+            # would otherwise be this tool's own empty directory.
+            env = self._command_config_environment(
+                env,
+                [
+                    pair
+                    for pair in self._command_config_pairs(env)
+                    if pair[0].lower() != "core.hookspath"
+                ],
+            )
         if env_overrides:
-            if set(env_overrides) != {"VERSIONKEEPING_PUBLICATION_ENDPOINT"}:
+            if len(env_overrides) != 1 or not (
+                set(env_overrides)
+                <= {
+                    "VERSIONKEEPING_PUBLICATION_ENDPOINT",
+                    "VERSIONKEEPING_PUBLICATION_POLICY_ENDPOINT",
+                }
+            ):
                 raise PolicyGate("GIT_CONFIG_ENVIRONMENT_OVERRIDE_REJECTED")
             env.update(env_overrides)
         self._verify_runtime_identity()
+        if on_command_start is not None:
+            on_command_start()
         try:
             completed = subprocess.run(
                 [self.git_executable, *credential_config, *args],
                 cwd=str(self.path),
                 env=env,
                 stdin=subprocess.DEVNULL,
-                text=True,
+                text=not raw_newlines,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=self.timeout_seconds,
@@ -1461,43 +1794,94 @@ class GitRepository:
         except subprocess.TimeoutExpired as error:
             raise PolicyGate(
                 "GIT_COMMAND_TIMEOUT",
-                operation=args[0] if args else "git",
+                operation=self._git_operation_name(args),
                 timeout_seconds=self.timeout_seconds,
             ) from error
         self._verify_runtime_identity()
+        if raw_newlines:
+            encoding = sys.getfilesystemencoding()
+            stdout = (
+                completed.stdout.decode(encoding, errors="surrogateescape")
+                if isinstance(completed.stdout, bytes)
+                else completed.stdout
+            )
+            stderr = (
+                completed.stderr.decode(encoding, errors="surrogateescape")
+                if isinstance(completed.stderr, bytes)
+                else completed.stderr
+            )
+            if stdout is not completed.stdout or stderr is not completed.stderr:
+                completed = subprocess.CompletedProcess(
+                    completed.args, completed.returncode, stdout, stderr
+                )
         if check and completed.returncode != 0 and completed.returncode not in allowed:
             raise RuntimeError(
                 f"git command failed ({completed.returncode}): "
-                f"{args[0] if args else 'git'}"
+                f"{self._git_operation_name(args)}"
             )
         return completed
 
-    def run_transport(self, args: Sequence[str], endpoint: str, *,
-                      check: bool = True, env_overrides: Optional[Dict[str, str]] = None):
-        self._establish_inert_policy()
+    def run_transport(
+        self,
+        args: Sequence[str],
+        endpoint: str,
+        *,
+        check: bool = True,
+        env_overrides: Optional[Dict[str, str]] = None,
+        expected_pre_push_hooks: Optional[Sequence[str]] = None,
+        on_command_start: Callable[[], None] | None = None,
+    ):
         _validate_transport_endpoint(endpoint, self.path, config_profile=self.config_profile)
         if env_overrides != {"VERSIONKEEPING_PUBLICATION_ENDPOINT": endpoint}:
             raise PolicyGate("GIT_CONFIG_ENVIRONMENT_OVERRIDE_REJECTED")
+        policy_config_args: list[str] = []
         index = 0
         while index < len(args):
             if args[index] == "-c" and index + 1 < len(args):
                 index += 2
             elif args[index].startswith("--config-env=remote.versionkeeping-publication-"):
+                suffix = "=VERSIONKEEPING_PUBLICATION_ENDPOINT"
+                if not args[index].endswith(suffix):
+                    raise PolicyGate("GIT_CONFIG_ENVIRONMENT_OVERRIDE_REJECTED")
+                policy_config_args.append(
+                    args[index][: -len(suffix)]
+                    + "=VERSIONKEEPING_PUBLICATION_POLICY_ENDPOINT"
+                )
                 index += 1
             else:
                 break
         if index == len(args) or args[index] not in {"ls-remote", "fetch", "push"}:
             raise PolicyGate("GIT_CREDENTIAL_TRANSPORT_REQUIRED")
+        policy_env_overrides = (
+            {"VERSIONKEEPING_PUBLICATION_POLICY_ENDPOINT": endpoint}
+            if policy_config_args
+            else None
+        )
+        self._establish_inert_policy(
+            config_args=policy_config_args,
+            env_overrides=policy_env_overrides,
+            refresh_skipped_hooks=True,
+        )
+        if expected_pre_push_hooks is not None:
+            self._require_skipped_pre_push_hooks_unchanged(
+                expected_pre_push_hooks,
+                config_args=policy_config_args,
+                env_overrides=policy_env_overrides,
+            )
         return self._run_raw(args, check=check, env_overrides=env_overrides,
-                             credential_endpoint=endpoint)
+                             credential_endpoint=endpoint,
+                             on_command_start=on_command_start)
 
     def _config_key_inventory(
         self,
         *,
         includes: bool,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
     ) -> list[tuple[str, str, str]]:
         result = self._run_raw(
             [
+                *config_args,
                 "config",
                 "--null",
                 "--show-origin",
@@ -1507,6 +1891,8 @@ class GitRepository:
                 "--list",
             ],
             check=False,
+            env_overrides=env_overrides,
+            raw_newlines=True,
         )
         if result.returncode != 0:
             raise PolicyGate("GIT_CONFIGURATION_UNAVAILABLE")
@@ -1520,10 +1906,20 @@ class GitRepository:
             for index in range(0, len(fields), 3)
         ]
 
-    def _establish_inert_policy(self) -> None:
-        if self._policy_established:
-            return
-        without_includes = self._config_key_inventory(includes=False)
+    def _establish_inert_policy(
+        self,
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+        refresh_skipped_hooks: bool = False,
+    ) -> None:
+        # Runs before every command: configuration written after an earlier
+        # check must not take effect, so the result is never cached.
+        without_includes = self._config_key_inventory(
+            includes=False,
+            config_args=config_args,
+            env_overrides=env_overrides,
+        )
         include_classes = {
             config_class
             for scope, _origin, key in without_includes
@@ -1538,11 +1934,545 @@ class GitRepository:
                 "UNSAFE_GIT_CONFIGURATION",
                 config_classes=sorted(include_classes),
             )
-        self._reject_configured_classes(
-            _unsafe_git_config_class,
-            scopes=None if self.config_profile == "hardened" else {"local", "worktree"},
+        inventory = self._config_key_inventory(
+            includes=True,
+            config_args=config_args,
+            env_overrides=env_overrides,
         )
-        self._policy_established = True
+        scopes = None if self.config_profile == "hardened" else {"local", "worktree"}
+        unsafe_classes = {
+            config_class
+            for scope, _origin, key in inventory
+            if scope != "command"
+            if scopes is None or scope in scopes
+            if (config_class := _unsafe_git_config_class(key)) is not None
+        }
+        if unsafe_classes:
+            raise PolicyGate(
+                "UNSAFE_GIT_CONFIGURATION",
+                config_classes=sorted(unsafe_classes),
+            )
+        self._require_hooks_kept_off(
+            inventory,
+            config_args=config_args,
+            env_overrides=env_overrides,
+        )
+        self._record_skipped_hooks(
+            config_args=config_args,
+            env_overrides=env_overrides,
+            refresh=refresh_skipped_hooks,
+        )
+
+    def _require_hooks_kept_off(
+        self,
+        inventory: list[tuple[str, str, str]],
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Refuse to run when a hook is not known to stay switched off."""
+        # Git lists the configuration this tool passes with each command. When
+        # the empty hooks directory is not in that list, this Git did not read
+        # it, and nothing here keeps a hook file or a configured hook out.
+        if not any(
+            scope == "command" and key.lower() == "core.hookspath"
+            for scope, _origin, key in inventory
+        ):
+            raise PolicyGate("GIT_COMMAND_CONFIGURATION_NOT_APPLIED")
+        # A hook defined in Git configuration is not found in a hooks
+        # directory: only the per-event switch keeps it out. The checks above
+        # refuse one in the repository's own configuration, so what is left is
+        # a hook the default profile loads from user-level or system-level
+        # configuration.
+        expected_hook_keys = {
+            key
+            for scope, _origin, key in inventory
+            if scope != "command" and _is_hook_setting_key(key)
+        }
+        names = {
+            key[len("hook.") : -len(".command")]
+            for key in expected_hook_keys
+            if key.lower().endswith(".command")
+        }
+        declared: dict[str, list[str]] = {}
+        invalid_hooks: set[str] = set()
+        has_valueless_setting = False
+        if expected_hook_keys:
+            declared, invalid_hooks, has_valueless_setting = (
+                self._configured_hook_settings(
+                    expected_hook_keys,
+                    config_args=config_args,
+                    env_overrides=env_overrides,
+                )
+            )
+        events: set[str] = set()
+        if names:
+            for name in names:
+                hook_events = declared.get(name, [])
+                # A hook this tool has no switch for cannot be kept switched
+                # off: one with a valueless event or command declaration, one
+                # with no event, one for an event outside the list, or one
+                # named like an event, which makes the event switch ambiguous.
+                if (
+                    name in invalid_hooks
+                    or name.lower() in DISABLED_HOOK_EVENT_SET
+                    or not hook_events
+                    or any(
+                        event not in DISABLED_HOOK_EVENT_SET
+                        for event in hook_events
+                    )
+                ):
+                    raise PolicyGate(
+                        "UNSAFE_GIT_CONFIGURATION",
+                        config_classes=["hook.*.command"],
+                    )
+                events.update(hook_events)
+        # A non-event-level key under an event's name (such as
+        # `hook.<event>.parallel`, even without a value or a matching
+        # `.command`) can make Git treat the event name as a hook friendly-name
+        # and ignore the per-event switch. Refuse it across every loaded scope
+        # before probing.
+        colliding_classes = {
+            config_class
+            for scope, _origin, key in inventory
+            if scope != "command"
+            if (config_class := _unsafe_hook_event_config_class(key))
+            is not None
+        }
+        if colliding_classes:
+            raise PolicyGate(
+                "UNSAFE_GIT_CONFIGURATION",
+                config_classes=sorted(colliding_classes),
+            )
+        # Any three-part `hook.<name>.<key>` declaration with no value is
+        # refused across every loaded scope before probing, regardless of key,
+        # letter case, or Git version.
+        if has_valueless_setting:
+            raise PolicyGate(
+                "UNSAFE_GIT_CONFIGURATION",
+                config_classes=["hook.*.* without value"],
+            )
+        if not names:
+            return
+        probe_names = ("probe", "") if "" in names else ("probe",)
+        pending = {
+            (probe_name, event)
+            for probe_name in probe_names
+            for event in events
+        } - self._hook_switch_verified
+        if not pending:
+            return
+        # Which hooks are configured is read again before every command. What
+        # the installed Git does with the switch does not change during a run,
+        # so each event is tried once.
+        if not self._git_honors_hook_event_switch(pending):
+            raise PolicyGate(
+                "GIT_HOOK_SWITCH_UNVERIFIED",
+                events=sorted({event for _name, event in pending}),
+            )
+        self._hook_switch_verified.update(pending)
+
+    def _configured_hook_settings(
+        self,
+        expected_hook_keys: set[str],
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> tuple[dict[str, list[str]], set[str], bool]:
+        listed = self._run_raw(
+            [
+                *config_args,
+                "config",
+                "--null",
+                "--show-scope",
+                "--includes",
+                "--get-regexp",
+                r"^hook\..*\..+$",
+            ],
+            check=False,
+            env_overrides=env_overrides,
+            raw_newlines=True,
+        )
+        if listed.returncode not in (0, 1):
+            raise PolicyGate("GIT_CONFIGURATION_UNAVAILABLE")
+        fields = listed.stdout.split("\0")
+        if fields and fields[-1] == "":
+            fields.pop()
+        if len(fields) % 2 != 0:
+            raise PolicyGate("GIT_CONFIGURATION_INVENTORY_MALFORMED")
+        events: dict[str, list[str]] = {}
+        invalid_hooks: set[str] = set()
+        seen_keys: set[str] = set()
+        has_valueless_setting = False
+        for index in range(0, len(fields), 2):
+            if fields[index] == "command":
+                continue
+            raw_entry = fields[index + 1]
+            newline = raw_entry.find("\n")
+            key = raw_entry if newline < 0 else raw_entry[:newline]
+            if not _is_hook_setting_key(key):
+                continue
+            seen_keys.add(key)
+            lowered = key.lower()
+            if newline < 0:
+                # Inspect only whether a value separator was present; never
+                # store or print a hook's command.
+                has_valueless_setting = True
+                if lowered.endswith(".command"):
+                    invalid_hooks.add(key[len("hook.") : -len(".command")])
+                elif lowered.endswith(".event"):
+                    invalid_hooks.add(key[len("hook.") : -len(".event")])
+                continue
+            if lowered.endswith(".event"):
+                name = key[len("hook.") : -len(".event")]
+                value = raw_entry[newline + 1 :]
+                if value == "":
+                    # Git reads an empty value as a reset of the events so far.
+                    events[name] = []
+                else:
+                    events.setdefault(name, []).append(value)
+        if not expected_hook_keys.issubset(seen_keys):
+            raise PolicyGate("GIT_CONFIGURATION_INVENTORY_MALFORMED")
+        return events, invalid_hooks, has_valueless_setting
+
+    def _run_hook_switch_probe(
+        self,
+        args: Sequence[str],
+        probe_repo: Path,
+        probe_home: Path,
+        *,
+        switched_off: bool,
+    ) -> subprocess.CompletedProcess:
+        # The probe repository gets this tool's command configuration and no
+        # user-level or system-level configuration, so the control run, which
+        # leaves the switch out, cannot reach a hook of the user's.
+        env = self._command_config_environment(
+            self.env,
+            [
+                ("core.hooksPath", str(self.hooks_path)),
+                *(
+                    (f"hook.{event}.enabled", "false")
+                    for event in (DISABLED_HOOK_EVENTS if switched_off else ())
+                ),
+            ],
+        )
+        env.update(
+            {
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "HOME": str(probe_home),
+                "XDG_CONFIG_HOME": str(probe_home / "xdg"),
+            }
+        )
+        self._verify_runtime_identity()
+        completed = subprocess.run(
+            [self.git_executable, *args],
+            cwd=str(probe_repo),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=self.timeout_seconds,
+        )
+        self._verify_runtime_identity()
+        return completed
+
+    def _git_honors_hook_event_switch(self, pending: set[tuple[str, str]]) -> bool:
+        """Try the per-event switch on a configured hook in a scratch repository.
+
+        For each event, a probe hook must run with the switch left out and
+        must not run with the switch set, even where the repository's own
+        configuration enables the event.
+        """
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="versionkeeping-hook-probe-"
+            ) as tmpdir:
+                probe_root = Path(tmpdir).resolve()
+                probe_repo = probe_root / "repo"
+                probe_home = probe_root / "home"
+                probe_repo.mkdir(mode=0o700)
+                probe_home.mkdir(mode=0o700)
+                initialized = self._run_hook_switch_probe(
+                    ["init", "-q"], probe_repo, probe_home, switched_off=True
+                )
+                if initialized.returncode != 0:
+                    return False
+                config_path = probe_repo / ".git" / "config"
+                base_config = config_path.read_bytes()
+                marker = probe_root / "marker"
+                token = "hook-switch-probe"
+                command = (
+                    f"printf %s {shlex.quote(token)} > {shlex.quote(str(marker))}"
+                )
+                escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+                for probe_name in sorted({name for name, _event in pending}):
+                    probe_events = sorted(
+                        event for name, event in pending if name == probe_name
+                    )
+                    config_path.write_bytes(base_config)
+                    with config_path.open(
+                        "a",
+                        encoding=sys.getfilesystemencoding(),
+                        errors="surrogateescape",
+                    ) as handle:
+                        handle.write(f'\n[hook "{probe_name}"]\n')
+                        for event in probe_events:
+                            handle.write(f"\tevent = {event}\n")
+                        handle.write(f'\tcommand = "{escaped}"\n\tenabled = true\n')
+                        for event in probe_events:
+                            handle.write(f'[hook "{event}"]\n\tenabled = true\n')
+                    for event in probe_events:
+                        if marker.exists():
+                            marker.unlink()
+                        control = self._run_hook_switch_probe(
+                            ["hook", "run", event],
+                            probe_repo,
+                            probe_home,
+                            switched_off=False,
+                        )
+                        if (
+                            control.returncode != 0
+                            or not marker.is_file()
+                            or marker.read_text(encoding="utf-8") != token
+                        ):
+                            return False
+                        marker.unlink()
+                        switched_off = self._run_hook_switch_probe(
+                            ["hook", "run", event],
+                            probe_repo,
+                            probe_home,
+                            switched_off=True,
+                        )
+                        if switched_off.returncode != 0 or marker.exists():
+                            return False
+                return True
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            return False
+
+    def _repository_skipped_hook_names(
+        self,
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> list[str]:
+        # Configured hooks: the names of their command keys, and the values of
+        # their event and enabled keys only. A command value is never requested.
+        entries: list[tuple[str, str, str | None]] = [
+            (scope, key, None)
+            for scope, _origin, key in self._config_key_inventory(
+                includes=True,
+                config_args=config_args,
+                env_overrides=env_overrides,
+            )
+            if key.lower().startswith("hook.") and key.lower().endswith(".command")
+        ]
+        listed = self._run_raw(
+            [
+                *config_args,
+                "config",
+                "--null",
+                "--show-scope",
+                "--includes",
+                "--get-regexp",
+                r"^hook\..*\.(event|enabled)$",
+            ],
+            check=False,
+            env_overrides=env_overrides,
+            raw_newlines=True,
+        )
+        if listed.returncode not in (0, 1):
+            raise PolicyGate("GIT_CONFIGURATION_UNAVAILABLE")
+        fields = listed.stdout.split("\0")
+        if fields and fields[-1] == "":
+            fields.pop()
+        if len(fields) % 2 != 0:
+            raise PolicyGate("GIT_CONFIGURATION_INVENTORY_MALFORMED")
+        for index in range(0, len(fields), 2):
+            key, separator, value = fields[index + 1].partition("\n")
+            entries.append((fields[index], key, value if separator else None))
+        # Every command points `core.hooksPath` at an empty directory, so the
+        # directory an ordinary Git command would use is looked up apart from
+        # it. The hardened profile refuses any configured hooks directory and
+        # derives the repository's own. The default profile asks Git with the
+        # override left out, which also honors a user-level setting.
+        hardened = self.config_profile == "hardened"
+        located_result = self._run_raw(
+            ["rev-parse", "--git-common-dir"]
+            if hardened
+            else [*config_args, "rev-parse", "--git-path", "hooks"],
+            check=False,
+            env_overrides=None if hardened else env_overrides,
+            raw_newlines=True,
+            ordinary_hooks_directory=not hardened,
+        )
+        if located_result.returncode != 0:
+            raise PolicyGate("GIT_HOOKS_DIRECTORY_UNAVAILABLE")
+        located = located_result.stdout.removesuffix("\n")
+        if not located or "\0" in located:
+            raise PolicyGate("GIT_HOOKS_DIRECTORY_UNAVAILABLE")
+        directory = self.path / located / "hooks" if hardened else self.path / located
+        return _skipped_hook_names(entries, directory)
+
+    @staticmethod
+    def _endpoint_policy_context(
+        endpoint: str,
+    ) -> tuple[list[str], dict[str, str]]:
+        alias = f"versionkeeping-publication-{secrets.token_hex(16)}"
+        env_name = "VERSIONKEEPING_PUBLICATION_POLICY_ENDPOINT"
+        return (
+            [f"--config-env=remote.{alias}.url={env_name}"],
+            {env_name: endpoint},
+        )
+
+    def _collect_skipped_pre_push_hooks(
+        self,
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> list[str]:
+        """List skipped `pre-push` hooks freshly across base and endpoint configs."""
+        try:
+            plain_names = self._repository_skipped_hook_names()
+            endpoint_names = (
+                self._repository_skipped_hook_names(
+                    config_args=config_args,
+                    env_overrides=env_overrides,
+                )
+                if config_args
+                else []
+            )
+        except (PolicyGate, RuntimeError, OSError) as error:
+            self._skipped_hooks_list_failed = True
+            raise _wrap_skipped_hooks_listing_error(error) from error
+        merged: list[str] = []
+        for source in (plain_names, endpoint_names):
+            for name in source:
+                if name not in self._skipped_hooks_seen:
+                    self._skipped_hooks_seen.append(name)
+                if name not in merged:
+                    merged.append(name)
+        return [
+            name
+            for name in sorted(
+                merged,
+                key=lambda item: (item.endswith("(hook file)"), merged.index(item)),
+            )
+            if name.partition(" ")[0] == "pre-push"
+        ]
+
+    def skipped_pre_push_hooks(self, endpoint: str) -> list[str]:
+        """List every skipped `pre-push` hook visible with or without `endpoint`."""
+        policy_config_args, policy_env_overrides = self._endpoint_policy_context(
+            endpoint
+        )
+        return self._collect_skipped_pre_push_hooks(
+            config_args=policy_config_args,
+            env_overrides=policy_env_overrides,
+        )
+
+    def _require_skipped_pre_push_hooks_unchanged(
+        self,
+        expected: Sequence[str],
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> None:
+        observed = self._collect_skipped_pre_push_hooks(
+            config_args=config_args,
+            env_overrides=env_overrides,
+        )
+        expected_list = list(expected)
+        added = [hook for hook in observed if hook not in expected_list]
+        removed = [hook for hook in expected_list if hook not in observed]
+        if added or removed or observed != expected_list:
+            raise PolicyGate(
+                "REVIEWED_SKIPPED_PRE_PUSH_HOOKS_CHANGED",
+                added=added,
+                removed=removed,
+                message=_format_skipped_pre_push_hooks_drift_message(
+                    added, removed
+                ),
+            )
+
+    @staticmethod
+    def _format_skipped_hooks_notice(names: list[str] | None) -> str | None:
+        if names is None:
+            return (
+                "notice: Git hooks are switched off in this repository for "
+                "this run; the hooks that did not run in it could not be listed"
+            )
+        if not names:
+            return None
+        return (
+            "notice: Git hooks switched off in this repository for this run "
+            "and not run in it: " + "; ".join(names)
+        )
+
+    def _merged_skipped_hook_names(self) -> list[str]:
+        event_order = {
+            event: index for index, event in enumerate(DISABLED_HOOK_EVENTS)
+        }
+        return sorted(
+            self._skipped_hooks_seen,
+            key=lambda item: (
+                event_order.get(item.partition(" ")[0], len(event_order)),
+                item.endswith("(hook file)"),
+                self._skipped_hooks_seen.index(item),
+            ),
+        )
+
+    def _record_skipped_hooks(
+        self,
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+        refresh: bool = False,
+    ) -> None:
+        endpoint_value = (
+            next(iter(env_overrides.values()))
+            if config_args and env_overrides
+            else None
+        )
+        context_key = (
+            _fingerprint(endpoint_value) if endpoint_value is not None else None
+        )
+        if not refresh and context_key in self._skipped_hooks_contexts:
+            return
+        self._skipped_hooks_contexts.add(context_key)
+        try:
+            names = self._repository_skipped_hook_names(
+                config_args=config_args,
+                env_overrides=env_overrides,
+            )
+        except (PolicyGate, RuntimeError, OSError):
+            self._skipped_hooks_list_failed = True
+            return
+        for name in names:
+            if name not in self._skipped_hooks_seen:
+                self._skipped_hooks_seen.append(name)
+
+    def skipped_hooks_notice(
+        self,
+        *,
+        config_args: Sequence[str] = (),
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> str | None:
+        """Say which hooks stay switched off, without running or reading one.
+
+        The notice speaks for this repository only. A repository that receives
+        a push runs its own Git process, which this tool does not configure.
+        """
+        try:
+            names = self._repository_skipped_hook_names(
+                config_args=config_args,
+                env_overrides=env_overrides,
+            )
+        except (PolicyGate, RuntimeError, OSError):
+            return self._format_skipped_hooks_notice(None)
+        return self._format_skipped_hooks_notice(names)
 
     def _configured_classes(
         self,
@@ -1616,6 +2546,7 @@ def _blocked(request: PublicationRequest, gate: PolicyGate) -> dict:
         "target_only_shas": [],
         "fast_forward": False,
         "rewrite_required": False,
+        "skipped_pre_push_hooks": None,
         "push": None,
         "postchecks": [],
     }
@@ -2029,9 +2960,19 @@ def _run_endpoint(
     suffix: Sequence[str] = (),
     *,
     check: bool = False,
+    expected_pre_push_hooks: Optional[Sequence[str]] = None,
+    on_command_start: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess:
     alias = f"versionkeeping-publication-{secrets.token_hex(16)}"
     env_name = "VERSIONKEEPING_PUBLICATION_ENDPOINT"
+    kwargs: dict[str, Any] = {
+        "check": check,
+        "env_overrides": {env_name: endpoint},
+    }
+    if expected_pre_push_hooks is not None:
+        kwargs["expected_pre_push_hooks"] = expected_pre_push_hooks
+    if on_command_start is not None:
+        kwargs["on_command_start"] = on_command_start
     return repo.run_transport(
         [
             "-c",
@@ -2045,8 +2986,7 @@ def _run_endpoint(
             *suffix,
         ],
         endpoint,
-        check=check,
-        env_overrides={env_name: endpoint},
+        **kwargs,
     )
 
 
@@ -2350,6 +3290,7 @@ def _snapshot(
                 start_advertised=start_advertised,
                 creation_base=creation_base,
             )
+        skipped_pre_push_hooks = tuple(repo.skipped_pre_push_hooks(endpoint))
         return RepositorySnapshot(
             remote=remote,
             ref=ref,
@@ -2359,6 +3300,7 @@ def _snapshot(
             target=target,
             start_is_ancestor=start_is_ancestor,
             config_profile=repo.config_profile,
+            skipped_pre_push_hooks=skipped_pre_push_hooks,
         )
     except PolicyGate as gate:
         gate.retain_context(context)

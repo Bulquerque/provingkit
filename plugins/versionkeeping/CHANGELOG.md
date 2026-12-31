@@ -4,6 +4,47 @@
 
 - Align the source and Claude adapter versions with the Kit's synchronized
   `0.1.0-trunk` development identity.
+- Tighten Git configuration and hook handling across
+  `using-persistent-git-worktrees` and `checkpointing-and-publishing-git-work`:
+  point every Git command at an empty hooks directory, switch hooks off per
+  event with scratch-probe verification, report skipped hooks on standard error,
+  recheck repository configuration around Git commands, run publication
+  transport checks, probes, and notices in the push-endpoint configuration
+  context, check repository config files for includes before Git opens the
+  clone and pin worktree-creation Git commands on the clone to the checked Git
+  directory, refuse a bare main clone, refuse any valueless `hook.<name>.<key>`
+  declaration across every loaded scope (whatever the key or letter case,
+  including `enabled` and `jobs` under an event's name, with or without a
+  command), and refuse any key other than `enabled` or `jobs` under a
+  switched-off hook event's name (matched case-insensitively, including
+  `hook.<event>.parallel`, worktree config, and included user-level or
+  system-level files) before probing while keeping other hook names with a
+  valued `.parallel` allowed.
+- Document that `using-persistent-git-worktrees` can create a worktree in a
+  repository that guarded publication (`checkpointing-and-publishing-git-work`)
+  will still refuse: worktree creation runs only local worktree commands and
+  admits verified switched-off repository configured hooks, whereas guarded
+  publication drives remote transport and credentials and rejects repository
+  configured hooks in both profiles before planning.
+- Read `hook.<name>.enabled` and `hook.<event>.enabled` with Git's boolean
+  rules when listing skipped hooks (treating in-range `0b` numbers as on so
+  hooks are never under-reported across C libraries), leaving out configured
+  hooks that the configuration already switches off while always naming
+  executable hook files even when their event is switched off. In
+  `publication-execution.md`, state what the publication and deletion tools
+  skip (hooks and Git LFS uploads), when to run a `pre-push` check by hand, and
+  when to stop and ask the operator. Also say when to report a skipped-hook
+  notice after a push or deletion.
+- Record skipped `pre-push` hooks in `skipped_pre_push_hooks` on publication
+  and remote-ref deletion plans, stop planning when hooks cannot be listed,
+  refuse plans without that field or with an invalid list, and re-check the
+  list right before push or deletion so execution stops with the attempted flag
+  false if `pre-push` hooks were added, removed, or became unreadable.
+- Report a check that refuses just before the push or deletion command starts
+  as that refusal, with the attempted flag false, and no longer as an attempt
+  with an unknown outcome. A failure after the command has started is still
+  reported as an attempt with an unknown outcome. An unexpected error just
+  before the command starts is reported as an internal failure, by its type.
 
 ## 0.1.0-alpha.8
 

@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import ssl
 import subprocess
 import sys
@@ -27,6 +28,7 @@ SKILL_DIR = (
 SCRIPTS = SKILL_DIR / "scripts"
 CLI = SCRIPTS / "execute_git_publication.py"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import git_publication.adapter as adapter  # noqa: E402
 import git_publication.execution as execution  # noqa: E402
@@ -39,27 +41,34 @@ from git_publication.execution import (  # noqa: E402
     load_plan_json,
     validate_ready_plan,
 )
+from test_git_publication_adapter import switches_off_configured_hooks  # noqa: E402
 
 
 def git(repo: Path, *args: str) -> str:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-        }
-    )
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
-    ).stdout.strip()
+    with tempfile.TemporaryDirectory() as home:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            {
+                "HOME": home,
+                "XDG_CONFIG_HOME": str(Path(home) / "xdg"),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+        )
+        return subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout.strip()
 
 
 def commit(repo: Path, name: str) -> str:
@@ -417,6 +426,404 @@ class PublicationExecutionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tempdir.cleanup()
         self.profile.stop()
+
+    def test_executor_names_the_pre_push_hook_it_does_not_run(self) -> None:
+        marker = self.root / "pre-push-ran"
+        secret = "pre-push-text-51c7ae"
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            f"#!/bin/sh\n# {secret}\ntouch {shlex.quote(str(marker))}\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o700)
+        plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(plan["status"], "ready", plan)
+        self.assertEqual(
+            plan.get("skipped_pre_push_hooks"), ["pre-push (hook file)"]
+        )
+        stderr = StringIO()
+
+        with mock.patch.object(sys, "stderr", stderr):
+            result = execute(self.repo, plan)
+
+        self.assertEqual(result["status"], "verified", result)
+        self.assertEqual(
+            [
+                line
+                for line in stderr.getvalue().splitlines()
+                if line.startswith("notice: ")
+            ],
+            [
+                "notice: Git hooks switched off in this repository for this run "
+                "and not run in it: pre-push (hook file)"
+            ],
+        )
+        self.assertFalse(marker.exists())
+        self.assertNotIn(secret, stderr.getvalue() + json.dumps(plan) + json.dumps(result))
+
+    def _host_compatible_env(self, home: Path):
+        return mock.patch.dict(
+            os.environ,
+            {
+                adapter.GIT_CONFIG_PROFILE_ENV: "host-compatible",
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / "xdg"),
+            },
+        )
+
+    def test_execute_stops_when_pre_push_hook_added_after_planning(self) -> None:
+        home = self.root / "home-added"
+        home.mkdir(mode=0o700)
+        (home / ".gitconfig").write_text("", encoding="utf-8")
+        marker = self.root / "added-hook-ran"
+        secret = "added-hook-secret-81d4c2"
+        with self._host_compatible_env(home):
+            plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(plan["status"], "ready", plan)
+        self.assertEqual(plan.get("skipped_pre_push_hooks"), [])
+
+        # Hook file added after planning (all Git versions).
+        hook_file = self.repo / ".git/hooks/pre-push"
+        hook_file.parent.mkdir(exist_ok=True)
+        hook_file.write_text(
+            f"#!/bin/sh\n# {secret}\ntouch {shlex.quote(str(marker))}\n",
+            encoding="utf-8",
+        )
+        hook_file.chmod(0o700)
+        with self._host_compatible_env(home):
+            file_result = execute(self.repo, plan)
+        self.assertEqual(file_result["status"], "blocked", file_result)
+        self.assertFalse(file_result["push_attempted"])
+        self.assertEqual(
+            file_result["reasons"][0]["code"],
+            "REVIEWED_SKIPPED_PRE_PUSH_HOOKS_CHANGED",
+        )
+        file_message = file_result["reasons"][0]["evidence"].get("message", "")
+        self.assertIn("pre-push (hook file)", file_message)
+        self.assertIn("new plan", file_message.lower())
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+        self.assertNotIn(secret, json.dumps(file_result))
+        hook_file.unlink()
+
+        # Configured hook added after planning.
+        (home / ".gitconfig").write_text(
+            '[hook "large files"]\n'
+            f'\tcommand = "touch {shlex.quote(str(marker))} # {secret}"\n'
+            "\tevent = pre-push\n",
+            encoding="utf-8",
+        )
+        with self._host_compatible_env(home):
+            cfg_result = execute(self.repo, plan)
+        self.assertEqual(cfg_result["status"], "blocked", cfg_result)
+        self.assertFalse(cfg_result["push_attempted"])
+        with adapter.GitRepository(
+            self.repo, config_profile="host-compatible"
+        ) as handle:
+            honors_switch = switches_off_configured_hooks(handle.git_executable)
+        if honors_switch:
+            self.assertEqual(
+                cfg_result["reasons"][0]["code"],
+                "REVIEWED_SKIPPED_PRE_PUSH_HOOKS_CHANGED",
+            )
+            cfg_message = cfg_result["reasons"][0]["evidence"].get("message", "")
+            self.assertIn(
+                'pre-push (configured hook "large files", global configuration)',
+                cfg_message,
+            )
+            self.assertIn("new plan", cfg_message.lower())
+        else:
+            self.assertEqual(
+                cfg_result["reasons"][0]["code"], "GIT_HOOK_SWITCH_UNVERIFIED"
+            )
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+        self.assertNotIn(secret, json.dumps(cfg_result))
+        self.assertFalse(marker.exists())
+
+    def test_execute_stops_when_hook_file_added_during_execute_before_last_check(
+        self,
+    ) -> None:
+        plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(plan["status"], "ready", plan)
+        self.assertEqual(plan.get("skipped_pre_push_hooks"), [])
+        marker = self.root / "late-hook-ran"
+        hook_file = self.repo / ".git/hooks/pre-push"
+        original_probe_default = execution._probe_default_branch
+        calls = 0
+
+        def add_hook_after_earlier_checks(repo, endpoint, object_format):
+            nonlocal calls
+            calls += 1
+            result = original_probe_default(repo, endpoint, object_format)
+            if calls == 2:
+                hook_file.parent.mkdir(exist_ok=True)
+                hook_file.write_text(
+                    f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n",
+                    encoding="utf-8",
+                )
+                hook_file.chmod(0o700)
+            return result
+
+        with mock.patch.object(
+            execution, "_probe_default_branch", side_effect=add_hook_after_earlier_checks
+        ):
+            result = execute(self.repo, plan)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["push_attempted"])
+        self.assertEqual(
+            result["reasons"][0]["code"],
+            "REVIEWED_SKIPPED_PRE_PUSH_HOOKS_CHANGED",
+        )
+        message = result["reasons"][0]["evidence"].get("message", "")
+        self.assertIn("pre-push (hook file)", message)
+        self.assertIn("new plan", message.lower())
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+        self.assertFalse(marker.exists())
+
+    def test_execute_stops_when_pre_push_hook_removed_after_planning(self) -> None:
+        home = self.root / "home-removed"
+        home.mkdir(mode=0o700)
+        (home / ".gitconfig").write_text("", encoding="utf-8")
+        hook_file = self.repo / ".git/hooks/pre-push"
+        hook_file.parent.mkdir(exist_ok=True)
+        hook_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hook_file.chmod(0o700)
+
+        with self._host_compatible_env(home):
+            plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(plan["status"], "ready", plan)
+        self.assertEqual(plan.get("skipped_pre_push_hooks"), ["pre-push (hook file)"])
+
+        hook_file.unlink()
+        with self._host_compatible_env(home):
+            result = execute(self.repo, plan)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["push_attempted"])
+        self.assertEqual(
+            result["reasons"][0]["code"],
+            "REVIEWED_SKIPPED_PRE_PUSH_HOOKS_CHANGED",
+        )
+        message = result["reasons"][0]["evidence"].get("message", "")
+        self.assertIn("pre-push (hook file)", message)
+        self.assertIn("new plan", message.lower())
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+        with adapter.GitRepository(
+            self.repo, config_profile="host-compatible"
+        ) as handle:
+            honors_switch = switches_off_configured_hooks(handle.git_executable)
+        if honors_switch:
+            (home / ".gitconfig").write_text(
+                '[hook "large files"]\n\tcommand = "true"\n\tevent = pre-push\n',
+                encoding="utf-8",
+            )
+            with self._host_compatible_env(home):
+                cfg_plan = plan_repository(self.repo, request(self.start, self.source))
+            self.assertEqual(
+                cfg_plan.get("skipped_pre_push_hooks"),
+                ['pre-push (configured hook "large files", global configuration)'],
+            )
+            (home / ".gitconfig").write_text("", encoding="utf-8")
+            with self._host_compatible_env(home):
+                cfg_result = execute(self.repo, cfg_plan)
+            self.assertEqual(cfg_result["status"], "blocked", cfg_result)
+            self.assertFalse(cfg_result["push_attempted"])
+            self.assertIn(
+                'pre-push (configured hook "large files", global configuration)',
+                cfg_result["reasons"][0]["evidence"].get("message", ""),
+            )
+            self.assertEqual(
+                git(self.remote, "rev-parse", "refs/heads/topic"), self.start
+            )
+
+    def test_execute_succeeds_when_listed_pre_push_hooks_are_unchanged(self) -> None:
+        home = self.root / "home-unchanged"
+        home.mkdir(mode=0o700)
+        marker = self.root / "unchanged-hook-ran"
+        secret = "unchanged-secret-3c5f9e"
+        hooks = self.repo / ".git/hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("pre-push", "reference-transaction"):
+            (hooks / name).write_text(
+                f"#!/bin/sh\n# {secret}\ntouch {shlex.quote(str(marker))}\n",
+                encoding="utf-8",
+            )
+            (hooks / name).chmod(0o700)
+        expected = ["pre-push (hook file)"]
+        with adapter.GitRepository(
+            self.repo, config_profile="host-compatible"
+        ) as handle:
+            honors_switch = switches_off_configured_hooks(handle.git_executable)
+        if honors_switch:
+            (home / ".gitconfig").write_text(
+                '[hook "large files"]\n'
+                f'\tcommand = "touch {shlex.quote(str(marker))} # {secret}"\n'
+                "\tevent = pre-push\n",
+                encoding="utf-8",
+            )
+            expected.insert(
+                0, 'pre-push (configured hook "large files", global configuration)'
+            )
+        else:
+            (home / ".gitconfig").write_text("", encoding="utf-8")
+
+        with self._host_compatible_env(home):
+            plan = plan_repository(self.repo, request(self.start, self.source))
+            self.assertEqual(plan["status"], "ready", plan)
+            self.assertEqual(plan.get("skipped_pre_push_hooks"), expected)
+            self.assertNotIn(secret, json.dumps(plan))
+            result = execute(self.repo, plan)
+
+        self.assertEqual(result["status"], "verified", result)
+        self.assertTrue(result["push_attempted"])
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.source)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(secret, json.dumps(result))
+
+    def test_unreadable_hooks_directory_stops_planning_and_execution(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permission checks")
+        hooks = self.repo / ".git/hooks"
+        hooks.mkdir(exist_ok=True)
+        self.addCleanup(lambda: hooks.chmod(0o700) if hooks.exists() else None)
+
+        # Searchable-but-not-listable hooks directory (mode 0100) still plans.
+        hooks.chmod(0o100)
+        searchable_plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(searchable_plan["status"], "ready", searchable_plan)
+        self.assertEqual(searchable_plan.get("skipped_pre_push_hooks"), [])
+
+        # Unreadable hooks directory (mode 000) stops planning with reason and
+        # no host path.
+        hooks.chmod(0o000)
+        blocked_plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(blocked_plan["status"], "blocked", blocked_plan)
+        self.assertIn("skipped_pre_push_hooks", blocked_plan)
+        self.assertIsNone(blocked_plan.get("skipped_pre_push_hooks"))
+        self.assertEqual(
+            blocked_plan["reasons"][0]["code"], "SKIPPED_HOOKS_UNLISTABLE"
+        )
+        plan_message = blocked_plan["reasons"][0]["evidence"].get("message", "")
+        self.assertIn("permission denied", plan_message.lower())
+        self.assertNotIn(str(self.root), json.dumps(blocked_plan))
+
+        # Making the hooks directory unreadable after planning stops execute
+        # before the push.
+        hooks.chmod(0o700)
+        ready_plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(ready_plan["status"], "ready", ready_plan)
+        hooks.chmod(0o000)
+        exec_result = execute(self.repo, ready_plan)
+        self.assertEqual(exec_result["status"], "blocked", exec_result)
+        self.assertFalse(exec_result["push_attempted"])
+        self.assertEqual(
+            exec_result["reasons"][0]["code"], "SKIPPED_HOOKS_UNLISTABLE"
+        )
+        exec_message = exec_result["reasons"][0]["evidence"].get("message", "")
+        self.assertIn("permission denied", exec_message.lower())
+        self.assertNotIn(str(self.root), json.dumps(exec_result))
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+    def test_missing_hooks_directory_and_dev_null_hooks_path_plan_with_empty_list(
+        self,
+    ) -> None:
+        hooks = self.repo / ".git/hooks"
+        if hooks.is_dir():
+            shutil.rmtree(hooks)
+        missing_plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(missing_plan["status"], "ready", missing_plan)
+        self.assertEqual(missing_plan.get("skipped_pre_push_hooks"), [])
+
+        hooks.mkdir(mode=0o700)
+        (hooks / "pre-push").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (hooks / "pre-push").chmod(0o700)
+        home = self.root / "home-devnull"
+        home.mkdir(mode=0o700)
+        (home / ".gitconfig").write_text("[core]\n\thooksPath = /dev/null\n", encoding="utf-8")
+        with self._host_compatible_env(home):
+            devnull_plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(devnull_plan["status"], "ready", devnull_plan)
+        self.assertEqual(devnull_plan.get("skipped_pre_push_hooks"), [])
+
+    def test_plan_without_skipped_pre_push_hooks_or_with_invalid_value_is_refused(
+        self,
+    ) -> None:
+        legacy = json.loads(json.dumps(self.plan))
+        legacy.pop("skipped_pre_push_hooks", None)
+        with self.assertRaisesRegex(MalformedPlan, "new plan"):
+            execute(self.repo, legacy)
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+        for bad_value in (
+            None,
+            "pre-push (hook file)",
+            [123],
+            [""],
+            ["pre-push (hook file)", "pre-push (hook file)"],
+        ):
+            with self.subTest(bad_value=bad_value):
+                bad_plan = json.loads(json.dumps(self.plan))
+                bad_plan["skipped_pre_push_hooks"] = bad_value
+                with self.assertRaises(MalformedPlan):
+                    validate_ready_plan(bad_plan)
+
+    def test_notice_does_not_speak_for_the_repository_that_receives_the_push(
+        self,
+    ) -> None:
+        # The default profile keeps user-level configuration. Here it names a
+        # hooks directory, which Git also uses in the repository that receives
+        # a push to a local path. The tools configure only the Git commands
+        # they start, so the notice speaks for this repository and no further.
+        pushed = self.root / "pre-push-ran"
+        received = self.root / "pre-receive-ran"
+        home = self.root / "home"
+        shared = home / "shared-hooks"
+        shared.mkdir(mode=0o700, parents=True)
+        for hook, marker in (("pre-push", pushed), ("pre-receive", received)):
+            (shared / hook).write_text(
+                f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8"
+            )
+            (shared / hook).chmod(0o700)
+        (home / ".gitconfig").write_text(
+            f"[core]\n\thooksPath = {shared}\n", encoding="utf-8"
+        )
+        stderr = StringIO()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    adapter.GIT_CONFIG_PROFILE_ENV: "host-compatible",
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / "xdg"),
+                },
+            ),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            plan = plan_repository(self.repo, request(self.start, self.source))
+            self.assertEqual(plan["status"], "ready", plan)
+            result = execute(self.repo, plan)
+
+        self.assertEqual(result["status"], "verified", result)
+        notice = (
+            "notice: Git hooks switched off in this repository for this run "
+            "and not run in it: pre-push (hook file); pre-receive (hook file)"
+        )
+        self.assertEqual(
+            [
+                line
+                for line in stderr.getvalue().splitlines()
+                if line.startswith("notice: ")
+            ],
+            # One line from the planner and one from the executor.
+            [notice, notice],
+        )
+        # Neither hook ran in this repository.
+        self.assertFalse(pushed.exists())
+        # The receiving repository ran its own Git process, with the user's
+        # hooks directory and without the switches.
+        self.assertTrue(received.exists())
 
     def _linux_https_closed_config(
         self,
@@ -2198,17 +2605,22 @@ class PublicationExecutionTests(unittest.TestCase):
         self.assertEqual(git(redirected, "rev-parse", "refs/heads/topic"), self.start)
 
     def test_push_failure_is_not_retried(self) -> None:
-        original = execution._run_endpoint
+        real_run = subprocess.run
         push_calls = 0
 
-        def fail_push(repo, endpoint, prefix, suffix=(), **kwargs):
+        def fail_push(*args, **kwargs):
             nonlocal push_calls
-            if "push" in prefix:
+            command = args[0] if args else kwargs.get("args")
+            if (
+                command
+                and command[0] == str(adapter.TRUSTED_SYSTEM_EXECUTABLES["git"])
+                and "push" in command
+            ):
                 push_calls += 1
-                return subprocess.CompletedProcess(["git", "push"], 1, "", "failed")
-            return original(repo, endpoint, prefix, suffix, **kwargs)
+                return subprocess.CompletedProcess(command, 1, "", "failed")
+            return real_run(*args, **kwargs)
 
-        with mock.patch.object(execution, "_run_endpoint", fail_push):
+        with mock.patch.object(adapter.subprocess, "run", fail_push):
             result = execute(self.repo, self.plan)
 
         self.assertEqual(push_calls, 1)
@@ -2243,6 +2655,280 @@ class PublicationExecutionTests(unittest.TestCase):
         reason = result["reasons"][0]
         self.assertEqual(reason["code"], "POST_PUSH_STATE_UNKNOWN")
         self.assertEqual(reason["evidence"]["failure_type"], "GIT_COMMAND_TIMEOUT")
+
+    def test_unsafe_config_before_push_start_blocks_as_unattempted(self) -> None:
+        original_run_endpoint = execution._run_endpoint
+        real_run = subprocess.run
+        push_started = 0
+        mutated = False
+
+        def add_unsafe_config(*args, **kwargs):
+            nonlocal mutated
+            prefix = args[2] if len(args) > 2 else kwargs.get("prefix", ())
+            if "push" in prefix and not mutated:
+                mutated = True
+                git(self.repo, "config", "filter.late.clean", "cat")
+            return original_run_endpoint(*args, **kwargs)
+
+        def record_run(*args, **kwargs):
+            nonlocal push_started
+            command = args[0] if args else kwargs.get("args")
+            if command and "push" in command:
+                push_started += 1
+            return real_run(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                execution, "_run_endpoint", side_effect=add_unsafe_config
+            ),
+            mock.patch.object(adapter.subprocess, "run", side_effect=record_run),
+        ):
+            result = execute(self.repo, self.plan)
+
+        self.assertTrue(mutated)
+        self.assertEqual(push_started, 0)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["push_attempted"])
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["UNSAFE_GIT_CONFIGURATION"],
+        )
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+    def test_config_check_timeout_before_push_start_blocks_as_unattempted(
+        self,
+    ) -> None:
+        original_run_endpoint = execution._run_endpoint
+        real_run = subprocess.run
+        in_push_endpoint = False
+        config_timed_out = False
+        push_started = 0
+
+        def wrap_run_endpoint(*args, **kwargs):
+            nonlocal in_push_endpoint
+            prefix = args[2] if len(args) > 2 else kwargs.get("prefix", ())
+            if "push" in prefix:
+                in_push_endpoint = True
+                try:
+                    return original_run_endpoint(*args, **kwargs)
+                finally:
+                    in_push_endpoint = False
+            return original_run_endpoint(*args, **kwargs)
+
+        def timeout_config_read(*args, **kwargs):
+            nonlocal config_timed_out, push_started
+            command = args[0] if args else kwargs.get("args")
+            if in_push_endpoint and command and "config" in command:
+                config_timed_out = True
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if command and "push" in command:
+                push_started += 1
+            return real_run(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                execution, "_run_endpoint", side_effect=wrap_run_endpoint
+            ),
+            mock.patch.object(
+                adapter.subprocess, "run", side_effect=timeout_config_read
+            ),
+        ):
+            result = execute(self.repo, self.plan)
+
+        self.assertTrue(config_timed_out)
+        self.assertEqual(push_started, 0)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["push_attempted"])
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["GIT_COMMAND_TIMEOUT"],
+        )
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+    def test_runtime_drift_before_push_start_blocks_as_unattempted(self) -> None:
+        home = self.root / "home-runtime-drift-before-push"
+        home.mkdir(mode=0o700)
+        (home / ".gitconfig").write_text("", encoding="utf-8")
+        with self._host_compatible_env(home):
+            plan = plan_repository(self.repo, request(self.start, self.source))
+        self.assertEqual(plan["status"], "ready", plan)
+
+        original_run_raw = adapter.GitRepository._run_raw
+        original_recheck = adapter.recheck_host_executable
+        real_run = subprocess.run
+        in_push_run_raw = False
+        recheck_raised = False
+        push_started = 0
+
+        def wrap_run_raw(repo, *args, **kwargs):
+            nonlocal in_push_run_raw
+            git_args = args[0] if args else kwargs.get("args", ())
+            if "push" in git_args:
+                in_push_run_raw = True
+                try:
+                    return original_run_raw(repo, *args, **kwargs)
+                finally:
+                    in_push_run_raw = False
+            return original_run_raw(repo, *args, **kwargs)
+
+        def fail_before_push_start(bound):
+            nonlocal recheck_raised
+            if in_push_run_raw and push_started == 0:
+                recheck_raised = True
+                raise OSError("runtime drift before push start")
+            return original_recheck(bound)
+
+        def record_run(*args, **kwargs):
+            nonlocal push_started
+            command = args[0] if args else kwargs.get("args")
+            if command and "push" in command:
+                push_started += 1
+            return real_run(*args, **kwargs)
+
+        with (
+            self._host_compatible_env(home),
+            mock.patch.object(adapter.GitRepository, "_run_raw", wrap_run_raw),
+            mock.patch.object(
+                adapter, "recheck_host_executable", side_effect=fail_before_push_start
+            ),
+            mock.patch.object(adapter.subprocess, "run", side_effect=record_run),
+        ):
+            result = execute(self.repo, plan)
+
+        self.assertTrue(recheck_raised)
+        self.assertEqual(push_started, 0)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertFalse(result["push_attempted"])
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["TRUSTED_GIT_RUNTIME_CHANGED"],
+        )
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+    def test_internal_error_before_push_start_is_raised(self) -> None:
+        original = execution._run_endpoint
+        raised_before_push = False
+
+        def fail_before_push(*args, **kwargs):
+            nonlocal raised_before_push
+            prefix = args[2] if len(args) > 2 else kwargs.get("prefix", ())
+            if "push" in prefix:
+                raised_before_push = True
+                raise ValueError("boom before push")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(
+            execution, "_run_endpoint", side_effect=fail_before_push
+        ):
+            with self.assertRaises(Exception) as raised:
+                execute(self.repo, self.plan)
+
+        self.assertTrue(raised_before_push)
+        self.assertIs(type(raised.exception), RuntimeError)
+        self.assertEqual(str(raised.exception), "ValueError")
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.start)
+
+    def test_command_reports_internal_error_before_push_start_by_type(self) -> None:
+        plan_path = self.root / "plan.json"
+        plan_bytes, digest = reviewed_plan(self.plan)
+        plan_path.write_bytes(plan_bytes)
+        arguments = [
+            "--repo",
+            str(self.repo),
+            "--plan",
+            str(plan_path),
+            "--reviewed-plan-sha256",
+            digest,
+        ]
+        original = execution._run_endpoint
+        cases = (
+            (
+                FileNotFoundError(2, "No such file or directory", "/made-up/file"),
+                "FileNotFoundError",
+                "/made-up/file",
+            ),
+            (
+                ValueError("made-up text"),
+                "ValueError",
+                "made-up text",
+            ),
+        )
+
+        for error, expected_type, made_up in cases:
+            with self.subTest(error_type=expected_type):
+                raised_before_push = False
+
+                def fail_before_push(*args, _error=error, **kwargs):
+                    nonlocal raised_before_push
+                    prefix = args[2] if len(args) > 2 else kwargs.get("prefix", ())
+                    if "push" in prefix:
+                        raised_before_push = True
+                        raise _error
+                    return original(*args, **kwargs)
+
+                stdout = StringIO()
+                stderr = StringIO()
+                with (
+                    mock.patch.object(
+                        execution, "_run_endpoint", side_effect=fail_before_push
+                    ),
+                    mock.patch.object(sys, "stdout", stdout),
+                    mock.patch.object(sys, "stderr", stderr),
+                ):
+                    returncode = execution_cli.main(arguments)
+
+                self.assertTrue(raised_before_push)
+                self.assertEqual(returncode, 3)
+                stdout_text = stdout.getvalue()
+                stderr_text = stderr.getvalue()
+                self.assertEqual(len(stdout_text.splitlines()), 1, stdout_text)
+                document = json.loads(stdout_text)
+                self.assertEqual(
+                    document,
+                    {
+                        "schema_version": 1,
+                        "error": {
+                            "code": "INTERNAL_FAILURE",
+                            "message": expected_type,
+                        },
+                    },
+                )
+                self.assertNotIn(made_up, stdout_text)
+                self.assertNotIn(made_up, stderr_text)
+                self.assertEqual(
+                    git(self.remote, "rev-parse", "refs/heads/topic"), self.start
+                )
+
+    def test_unsafe_config_after_push_returns_unknown_state(self) -> None:
+        real_run = subprocess.run
+        push_started = 0
+
+        def mutate_after_push(*args, **kwargs):
+            nonlocal push_started
+            command = args[0] if args else kwargs.get("args")
+            completed = real_run(*args, **kwargs)
+            if command and "push" in command:
+                push_started += 1
+                git(self.repo, "config", "filter.late.clean", "cat")
+            return completed
+
+        with mock.patch.object(
+            adapter.subprocess, "run", side_effect=mutate_after_push
+        ):
+            result = execute(self.repo, self.plan)
+
+        self.assertEqual(push_started, 1)
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertTrue(result["push_attempted"])
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["POST_PUSH_STATE_UNKNOWN"],
+        )
+        self.assertEqual(
+            result["reasons"][0]["evidence"]["failure_type"],
+            "UNSAFE_GIT_CONFIGURATION",
+        )
+        self.assertEqual(git(self.remote, "rev-parse", "refs/heads/topic"), self.source)
 
     def test_unexpected_post_push_failure_returns_unknown_without_retry(self) -> None:
         original_probe = execution._probe_ref

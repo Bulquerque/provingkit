@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -80,6 +81,39 @@ SCP_ENDPOINT_RE = re.compile(
 GRAPHITE_METADATA_MAX_BYTES = 64 * 1024 * 1024
 SUPPORTED_GRAPHITE_VERSION = "1.8.6"
 TRUSTED_COMMAND_PATH = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+DISABLED_HOOK_EVENTS = (
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "receive-report",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+)
+DISABLED_HOOK_EVENT_SET = frozenset(DISABLED_HOOK_EVENTS)
+HOOK_EVENT_CONFIG_KEYS = frozenset(("enabled", "jobs"))
 TRUSTED_SYSTEM_EXECUTABLES = {
     "git": Path("/usr/bin/git"),
     "ssh": Path("/usr/bin/ssh"),
@@ -146,10 +180,45 @@ GRAPHITE_METADATA_MIGRATIONS = (
     "20260220_add_parent_head_revision",
 )
 _EMPTY_HOOKS: tempfile.TemporaryDirectory[str] | None = None
+# `(probe hook name, event)` pairs for which the installed Git was shown to
+# honor the per-event hook switch during this run.
+_HOOK_SWITCH_VERIFIED: set[tuple[str, str]] = set()
+_SKIPPED_HOOKS_REPORTING = False
+_SKIPPED_HOOKS_REPORTED = False
+_EXPECTED_SUBMIT_PRE_PUSH_HOOKS: list[str] | None = None
+
+
+@contextmanager
+def _report_skipped_hooks_once() -> Iterator[None]:
+    global _SKIPPED_HOOKS_REPORTING, _SKIPPED_HOOKS_REPORTED
+    previous_reporting = _SKIPPED_HOOKS_REPORTING
+    previous_reported = _SKIPPED_HOOKS_REPORTED
+    _SKIPPED_HOOKS_REPORTING = True
+    _SKIPPED_HOOKS_REPORTED = False
+    try:
+        yield
+    finally:
+        _SKIPPED_HOOKS_REPORTING = previous_reporting
+        _SKIPPED_HOOKS_REPORTED = previous_reported
+
+
+@contextmanager
+def _expected_submit_pre_push_hooks(expected: list[str]) -> Iterator[None]:
+    global _EXPECTED_SUBMIT_PRE_PUSH_HOOKS
+    previous = _EXPECTED_SUBMIT_PRE_PUSH_HOOKS
+    _EXPECTED_SUBMIT_PRE_PUSH_HOOKS = list(expected)
+    try:
+        yield
+    finally:
+        _EXPECTED_SUBMIT_PRE_PUSH_HOOKS = previous
 
 
 class GraphiteTransportError(PublicationError):
     """The requested Graphite transport cannot be bound safely."""
+
+
+class _PreSubmitHookCheckFailed(GraphiteTransportError):
+    """Stopped before `gt submit` because a Git policy or pre-push hook check failed."""
 
 
 def _canonical(value: Any) -> bytes:
@@ -439,6 +508,9 @@ def _environment(
         ("gc.auto", "0"),
         ("maintenance.auto", "false"),
     )
+    hook_disable_config = tuple(
+        (f"hook.{event}.enabled", "false") for event in DISABLED_HOOK_EVENTS
+    )
     if profile == "hardened":
         environment.update(
             {
@@ -446,14 +518,71 @@ def _environment(
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_SYSTEM": os.devnull,
-                "GIT_CONFIG_COUNT": str(len(closed_config)),
                 "GIT_PROTOCOL_FROM_USER": "0",
             }
         )
-        for index, (key, value) in enumerate(closed_config):
-            environment[f"GIT_CONFIG_KEY_{index}"] = key
-            environment[f"GIT_CONFIG_VALUE_{index}"] = value
+        command_config = (*closed_config, *hook_disable_config)
+    else:
+        # Both profiles point `core.hooksPath` at the empty directory, so a
+        # hook file stays out without relying on the per-event switch. The
+        # switch is what keeps a hook defined in Git configuration from
+        # running, and `_require_hooks_kept_off` checks both.
+        command_config = (closed_config[0], *hook_disable_config)
+    environment["GIT_CONFIG_COUNT"] = str(len(command_config))
+    for index, (key, value) in enumerate(command_config):
+        environment[f"GIT_CONFIG_KEY_{index}"] = key
+        environment[f"GIT_CONFIG_VALUE_{index}"] = value
     return environment
+
+
+def _environment_variant(
+    environment: dict[str, str],
+    *,
+    ordinary_hooks_directory: bool,
+    hook_switch: bool,
+    probe_home: Path | None,
+) -> dict[str, str]:
+    """Adjust one command's environment away from the usual one.
+
+    `ordinary_hooks_directory` leaves the empty hooks directory out, only to
+    ask Git where its hooks directory is. `hook_switch=False` and `probe_home`
+    are for the hook switch probe, which runs in a scratch repository without
+    user-level or system-level configuration.
+    """
+    command_config = [
+        (key, value)
+        for key, value in (
+            (
+                environment[f"GIT_CONFIG_KEY_{index}"],
+                environment[f"GIT_CONFIG_VALUE_{index}"],
+            )
+            for index in range(int(environment["GIT_CONFIG_COUNT"]))
+        )
+        if not (ordinary_hooks_directory and key == "core.hooksPath")
+        if hook_switch or not key.startswith("hook.")
+    ]
+    adjusted = {
+        key: value
+        for key, value in environment.items()
+        if key != "GIT_CONFIG_COUNT"
+        and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    if probe_home is not None:
+        adjusted.update(
+            {
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "HOME": str(probe_home),
+                "XDG_CONFIG_HOME": str(probe_home / "xdg"),
+            }
+        )
+    adjusted["GIT_CONFIG_COUNT"] = str(len(command_config))
+    for index, (key, value) in enumerate(command_config):
+        adjusted[f"GIT_CONFIG_KEY_{index}"] = key
+        adjusted[f"GIT_CONFIG_VALUE_{index}"] = value
+    return adjusted
 
 
 def _run_raw(
@@ -462,6 +591,10 @@ def _run_raw(
     cwd: Path,
     timeout: int = READ_TIMEOUT_SECONDS,
     allowed: tuple[int, ...] = (),
+    raw_newlines: bool = False,
+    ordinary_hooks_directory: bool = False,
+    hook_switch: bool = True,
+    probe_home: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     profile = _git_config_profile()
     bindings: list[_host_trust.HostExecutable] = []
@@ -469,6 +602,13 @@ def _run_raw(
         arguments, cwd, profile=profile, bindings=bindings
     )
     environment = _environment(profile, root=cwd, bindings=bindings)
+    if ordinary_hooks_directory or not hook_switch or probe_home is not None:
+        environment = _environment_variant(
+            environment,
+            ordinary_hooks_directory=ordinary_hooks_directory,
+            hook_switch=hook_switch,
+            probe_home=probe_home,
+        )
 
     def recheck() -> None:
         try:
@@ -483,7 +623,7 @@ def _run_raw(
             bound_arguments,
             cwd=cwd,
             env=environment,
-            text=True,
+            text=not raw_newlines,
             capture_output=True,
             check=False,
             timeout=timeout,
@@ -493,11 +633,49 @@ def _run_raw(
             f"command did not complete: {arguments[0]}"
         ) from error
     recheck()
+    if raw_newlines:
+        encoding = sys.getfilesystemencoding()
+        stdout = (
+            result.stdout.decode(encoding, errors="surrogateescape")
+            if isinstance(result.stdout, bytes)
+            else result.stdout
+        )
+        stderr = (
+            result.stderr.decode(encoding, errors="surrogateescape")
+            if isinstance(result.stderr, bytes)
+            else result.stderr
+        )
+        if stdout is not result.stdout or stderr is not result.stderr:
+            result = subprocess.CompletedProcess(
+                result.args, result.returncode, stdout, stderr
+            )
     if result.returncode != 0 and result.returncode not in allowed:
         raise GraphiteTransportError(
             f"command failed with status {result.returncode}: {arguments[0]}"
         )
     return result
+
+
+def _is_hook_setting_key(key: str) -> bool:
+    normalized = key.lower()
+    if not normalized.startswith("hook."):
+        return False
+    _name, separator, variable = normalized[len("hook.") :].rpartition(".")
+    return bool(separator and variable)
+
+
+def _unsafe_hook_event_config_class(key: str) -> str | None:
+    normalized = key.lower()
+    if not normalized.startswith("hook."):
+        return None
+    name, separator, variable = normalized[len("hook.") :].rpartition(".")
+    if (
+        separator
+        and name in DISABLED_HOOK_EVENT_SET
+        and variable not in HOOK_EVENT_CONFIG_KEYS
+    ):
+        return "hook.<event>.*"
+    return None
 
 
 def _unsafe_git_config_class(key: str) -> str | None:
@@ -521,29 +699,29 @@ def _unsafe_git_config_class(key: str) -> str | None:
     if normalized.startswith("include.") or normalized.startswith("includeif."):
         return "include*.path"
     patterns = (
-        (r"protocol(?:\.[^.]+)?\.allow", "protocol.*.allow"),
+        (r"protocol(?:\..*)?\.allow", "protocol.*.allow"),
         (
-            r"filter\..+\.(?:clean|smudge|process)",
+            r"filter\..*\.(?:clean|smudge|process)",
             "filter.*.(clean|smudge|process)",
         ),
-        (r"hook\..+\.command", "hook.*.command"),
-        (r"gpg\..+\.program", "gpg.*.program"),
-        (r"credential(?:\..+)?\.helper", "credential.*.helper"),
-        (r"diff\..+\.(?:command|textconv)", "diff.*.(command|textconv)"),
-        (r"difftool\..+\.cmd", "difftool.*.cmd"),
-        (r"merge\..+\.driver", "merge.*.driver"),
-        (r"mergetool\..+\.cmd", "mergetool.*.cmd"),
+        (r"hook\..*\.command", "hook.*.command"),
+        (r"gpg\..*\.program", "gpg.*.program"),
+        (r"credential(?:\..*)?\.helper", "credential.*.helper"),
+        (r"diff\..*\.(?:command|textconv)", "diff.*.(command|textconv)"),
+        (r"difftool\..*\.cmd", "difftool.*.cmd"),
+        (r"merge\..*\.driver", "merge.*.driver"),
+        (r"mergetool\..*\.cmd", "mergetool.*.cmd"),
         (
-            r"remote\..+\.(?:vcs|uploadpack|receivepack)",
+            r"remote\..*\.(?:vcs|uploadpack|receivepack)",
             "remote.*.(vcs|uploadpack|receivepack)",
         ),
-        (r"url\..+\.(?:insteadof|pushinsteadof)", "url.*.(insteadOf|pushInsteadOf)"),
-        (r"submodule\..+\.update", "submodule.*.update"),
+        (r"url\..*\.(?:insteadof|pushinsteadof)", "url.*.(insteadOf|pushInsteadOf)"),
+        (r"submodule\..*\.update", "submodule.*.update"),
     )
     for pattern, config_class in patterns:
-        if re.fullmatch(pattern, normalized):
+        if re.fullmatch(pattern, normalized, re.DOTALL):
             return config_class
-    return None
+    return _unsafe_hook_event_config_class(normalized)
 
 
 def _config_key_inventory(root: Path, *, includes: bool) -> list[tuple[str, str, str]]:
@@ -559,6 +737,7 @@ def _config_key_inventory(root: Path, *, includes: bool) -> list[tuple[str, str,
             "--list",
         ],
         cwd=root,
+        raw_newlines=True,
     )
     fields = result.stdout.split("\0")
     if fields and fields[-1] == "":
@@ -584,24 +763,33 @@ def _effective_config_sha256(root: Path, profile: str | None = None) -> str:
             "--list",
         ],
         cwd=root,
+        raw_newlines=True,
     )
     fields = result.stdout.split("\0")
     if fields and fields[-1] == "":
         fields.pop()
     if len(fields) % 3 != 0:
         raise GraphiteTransportError("Git configuration inventory is malformed")
-    inventory: list[dict[str, str]] = []
+    inventory: list[dict[str, str | None]] = []
     for index in range(0, len(fields), 3):
         scope, origin, key_value = fields[index : index + 3]
-        if "\n" not in key_value:
+        key, separator, value = key_value.partition("\n")
+        if not key:
             raise GraphiteTransportError("Git configuration inventory is malformed")
-        key, value = key_value.split("\n", 1)
         if scope != "command":
             inventory.append(
-                {"scope": scope, "origin": origin, "key": key, "value": value}
+                {
+                    "scope": scope,
+                    "origin": origin,
+                    "key": key,
+                    "value": value if separator else None,
+                }
             )
     inventory.insert(0, {"config_profile": profile})
-    return _sha_bytes(_canonical(inventory))
+    encoded = json.dumps(
+        inventory, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8", errors="surrogatepass")
+    return _sha_bytes(encoded)
 
 
 def _local_remote_path(endpoint: str, root: Path) -> Path | None:
@@ -769,6 +957,7 @@ def _validate_repository_remotes(root: Path) -> None:
         ],
         cwd=root,
         allowed=(1,),
+        raw_newlines=True,
     )
     fields = result.stdout.split("\0")
     if fields and fields[-1] == "":
@@ -780,7 +969,10 @@ def _validate_repository_remotes(root: Path) -> None:
         _validate_remote_endpoint(endpoint, root)
 
 
-def _establish_inert_git_policy(root: Path) -> str:
+def _establish_inert_git_policy(
+    root: Path, *, report_skipped_hooks: bool = True
+) -> str:
+    global _SKIPPED_HOOKS_REPORTED
     profile = _git_config_profile()
     scopes = {"local", "worktree"} if profile == "host-compatible" else None
     without_includes = _config_key_inventory(root, includes=False)
@@ -811,8 +1003,239 @@ def _establish_inert_git_policy(root: Path) -> str:
             "unsafe repository Git configuration: "
             + ",".join(sorted(unsafe_classes))
         )
+    _require_hooks_kept_off(root, inventory)
     _validate_repository_remotes(root)
-    return _effective_config_sha256(root, profile)
+    digest = _effective_config_sha256(root, profile)
+    if report_skipped_hooks and _SKIPPED_HOOKS_REPORTING and not _SKIPPED_HOOKS_REPORTED:
+        # Once per run, immediately after the first check that passes: a
+        # rejected request or refused repository gets no further Git command
+        # and no notice.
+        _SKIPPED_HOOKS_REPORTED = True
+        notice = _format_skipped_hooks_notice(root)
+        if notice is not None:
+            print(notice, file=sys.stderr)
+    return digest
+
+
+def _require_hooks_kept_off(
+    root: Path, inventory: list[tuple[str, str, str]]
+) -> None:
+    """Refuse to run when a hook is not known to stay switched off."""
+    # Git lists the configuration this tool passes with each command. When the
+    # empty hooks directory is not in that list, this Git did not read it, and
+    # nothing here keeps a hook file or a configured hook out.
+    if not any(
+        scope == "command" and key.lower() == "core.hookspath"
+        for scope, _origin, key in inventory
+    ):
+        raise GraphiteTransportError(
+            "Git did not apply the configuration that keeps hooks switched off"
+        )
+    # A hook defined in Git configuration is not found in a hooks directory:
+    # only the per-event switch keeps it out. The checks before this one refuse
+    # one in the repository's own configuration, so what is left is a hook the
+    # default profile loads from user-level or system-level configuration.
+    expected_hook_keys = {
+        key
+        for scope, _origin, key in inventory
+        if scope != "command" and _is_hook_setting_key(key)
+    }
+    names = {
+        key[len("hook.") : -len(".command")]
+        for key in expected_hook_keys
+        if key.lower().endswith(".command")
+    }
+    declared: dict[str, list[str]] = {}
+    invalid_hooks: set[str] = set()
+    has_valueless_setting = False
+    if expected_hook_keys:
+        declared, invalid_hooks, has_valueless_setting = (
+            _configured_hook_settings(root, expected_hook_keys)
+        )
+    events: set[str] = set()
+    if names:
+        for name in names:
+            hook_events = declared.get(name, [])
+            # A hook this tool has no switch for cannot be kept switched off:
+            # one with a valueless event or command declaration, one with no
+            # event, one for an event outside the list, or one named like an
+            # event, which makes the event switch ambiguous.
+            if (
+                name in invalid_hooks
+                or name.lower() in DISABLED_HOOK_EVENT_SET
+                or not hook_events
+                or any(
+                    event not in DISABLED_HOOK_EVENT_SET for event in hook_events
+                )
+            ):
+                raise GraphiteTransportError(
+                    "unsafe Git configuration: hook.*.command"
+                )
+            events.update(hook_events)
+    # A non-event-level key under an event's name (such as
+    # `hook.<event>.parallel`, even without a value or a matching `.command`)
+    # can make Git treat the event name as a hook friendly-name and ignore the
+    # per-event switch. Refuse it across every loaded scope before probing.
+    colliding_classes = {
+        config_class
+        for scope, _origin, key in inventory
+        if scope != "command"
+        if (config_class := _unsafe_hook_event_config_class(key)) is not None
+    }
+    if colliding_classes:
+        raise GraphiteTransportError(
+            "unsafe Git configuration: " + ",".join(sorted(colliding_classes))
+        )
+    # Any three-part `hook.<name>.<key>` declaration with no value is refused
+    # across every loaded scope before probing, regardless of key, letter case,
+    # or Git version.
+    if has_valueless_setting:
+        raise GraphiteTransportError(
+            "unsafe Git configuration: hook.*.* without value"
+        )
+    if not names:
+        return
+    probe_names = ("probe", "") if "" in names else ("probe",)
+    pending = {
+        (probe_name, event) for probe_name in probe_names for event in events
+    } - _HOOK_SWITCH_VERIFIED
+    if not pending:
+        return
+    # Which hooks are configured is read again before every command. What the
+    # installed Git does with the switch does not change during a run, so each
+    # event is tried once.
+    if not _git_honors_hook_event_switch(pending):
+        raise GraphiteTransportError(
+            "Git was not shown to keep configured hooks switched off: "
+            + ",".join(sorted({event for _name, event in pending}))
+        )
+    _HOOK_SWITCH_VERIFIED.update(pending)
+
+
+def _configured_hook_settings(
+    root: Path, expected_hook_keys: set[str]
+) -> tuple[dict[str, list[str]], set[str], bool]:
+    listed = _run_raw(
+        [
+            "git",
+            "config",
+            "--null",
+            "--show-scope",
+            "--includes",
+            "--get-regexp",
+            r"^hook\..*\..+$",
+        ],
+        cwd=root,
+        allowed=(1,),
+        raw_newlines=True,
+    )
+    fields = listed.stdout.split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 2 != 0:
+        raise GraphiteTransportError("Git hook configuration inventory is malformed")
+    events: dict[str, list[str]] = {}
+    invalid_hooks: set[str] = set()
+    seen_keys: set[str] = set()
+    has_valueless_setting = False
+    for index in range(0, len(fields), 2):
+        if fields[index] == "command":
+            continue
+        raw_entry = fields[index + 1]
+        newline = raw_entry.find("\n")
+        key = raw_entry if newline < 0 else raw_entry[:newline]
+        if not _is_hook_setting_key(key):
+            continue
+        seen_keys.add(key)
+        lowered = key.lower()
+        if newline < 0:
+            # Inspect only whether a value separator was present; never store
+            # or print a hook's command.
+            has_valueless_setting = True
+            if lowered.endswith(".command"):
+                invalid_hooks.add(key[len("hook.") : -len(".command")])
+            elif lowered.endswith(".event"):
+                invalid_hooks.add(key[len("hook.") : -len(".event")])
+            continue
+        if lowered.endswith(".event"):
+            name = key[len("hook.") : -len(".event")]
+            value = raw_entry[newline + 1 :]
+            if value == "":
+                # Git reads an empty value as a reset of the events so far.
+                events[name] = []
+            else:
+                events.setdefault(name, []).append(value)
+    if not expected_hook_keys.issubset(seen_keys):
+        raise GraphiteTransportError("Git hook configuration inventory is malformed")
+    return events, invalid_hooks, has_valueless_setting
+
+
+def _git_honors_hook_event_switch(pending: set[tuple[str, str]]) -> bool:
+    """Try the per-event switch on a configured hook in a scratch repository.
+
+    For each event, a probe hook must run with the switch left out and must
+    not run with the switch set, even where the repository's own configuration
+    enables the event. The scratch repository gets no user-level or
+    system-level configuration, so the run that leaves the switch out cannot
+    reach a hook of the user's.
+    """
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="mergecraft-graphite-hook-probe-"
+        ) as tmpdir:
+            probe_root = Path(tmpdir).resolve()
+            probe_repo = probe_root / "repo"
+            probe_home = probe_root / "home"
+            probe_repo.mkdir(mode=0o700)
+            probe_home.mkdir(mode=0o700)
+            _run_raw(["git", "init", "-q"], cwd=probe_repo, probe_home=probe_home)
+            config_path = probe_repo / ".git" / "config"
+            base_config = config_path.read_bytes()
+            marker = probe_root / "marker"
+            token = "hook-switch-probe"
+            command = f"printf %s {shlex.quote(token)} > {shlex.quote(str(marker))}"
+            escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+            for probe_name in sorted({name for name, _event in pending}):
+                probe_events = sorted(
+                    event for name, event in pending if name == probe_name
+                )
+                config_path.write_bytes(base_config)
+                with config_path.open(
+                    "a",
+                    encoding=sys.getfilesystemencoding(),
+                    errors="surrogateescape",
+                ) as handle:
+                    handle.write(f'\n[hook "{probe_name}"]\n')
+                    for event in probe_events:
+                        handle.write(f"\tevent = {event}\n")
+                    handle.write(f'\tcommand = "{escaped}"\n\tenabled = true\n')
+                    for event in probe_events:
+                        handle.write(f'[hook "{event}"]\n\tenabled = true\n')
+                for event in probe_events:
+                    if marker.exists():
+                        marker.unlink()
+                    _run_raw(
+                        ["git", "hook", "run", event],
+                        cwd=probe_repo,
+                        hook_switch=False,
+                        probe_home=probe_home,
+                    )
+                    if (
+                        not marker.is_file()
+                        or marker.read_text(encoding="utf-8") != token
+                    ):
+                        return False
+                    marker.unlink()
+                    _run_raw(
+                        ["git", "hook", "run", event],
+                        cwd=probe_repo,
+                        probe_home=probe_home,
+                    )
+                    if marker.exists():
+                        return False
+            return True
+    except (GraphiteTransportError, OSError, UnicodeError):
+        return False
 
 
 def _run(
@@ -820,8 +1243,290 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     executable = Path(arguments[0]).name if arguments else ""
     if executable in {"git", "gt"}:
-        _establish_inert_git_policy(cwd)
+        if _EXPECTED_SUBMIT_PRE_PUSH_HOOKS is not None and arguments[:2] == [
+            "gt",
+            "submit",
+        ]:
+            # `gt submit` has not started yet: a refusal here is a stop, not a
+            # transport outcome to inspect.
+            try:
+                _establish_inert_git_policy(cwd)
+                observed = _skipped_pre_push_hooks(cwd)
+                _require_skipped_pre_push_hooks_unchanged(
+                    _EXPECTED_SUBMIT_PRE_PUSH_HOOKS,
+                    observed,
+                )
+            except GraphiteTransportError as error:
+                raise _PreSubmitHookCheckFailed(str(error)) from error
+        else:
+            _establish_inert_git_policy(cwd)
     return _run_raw(arguments, cwd=cwd, timeout=timeout)
+
+
+def _parse_git_maybe_bool(value: str | None) -> bool | None:
+    """Return True, False, or None when Git ignores `value` as a boolean.
+
+    In-range `0b` numbers always return True: whether Git parses `0b` depends
+    on its C library, so treating them as on can only over-report a hook.
+    """
+    if value is None:
+        return True
+    if not value.isascii():
+        return None
+    lowered = value.lower()
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"", "false", "no", "off"}:
+        return False
+    match = re.fullmatch(
+        r"[ \t\n\v\f\r]*([+-]?)"
+        r"(0x[0-9a-f]+|0b[01]+|0[0-7]*|[1-9][0-9]{0,9})([kmg]?)",
+        lowered,
+    )
+    if match is None:
+        return None
+    sign, digits, unit = match.groups()
+    base = {"0x": 16, "0b": 2}.get(digits[:2], 8 if digits[0] == "0" else 10)
+    scale = {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[unit]
+    number = (-1 if sign == "-" else 1) * int(digits, base) * scale
+    if not -(1 << 31) <= number < (1 << 31):
+        return None
+    return True if base == 2 else (number != 0)
+
+
+def _os_error_reason(error: OSError) -> str:
+    if error.strerror:
+        return error.strerror
+    if error.errno is not None:
+        return os.strerror(error.errno)
+    return type(error).__name__
+
+
+def _validate_skipped_pre_push_hooks(value: Any) -> None:
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(item, str) and bool(item) for item in value)
+        or len(value) != len(set(value))
+    ):
+        raise GraphiteTransportError(
+            "plan skipped_pre_push_hooks must be a list of distinct strings; "
+            "create a new plan"
+        )
+
+
+def _format_skipped_pre_push_hooks_drift_message(
+    added: list[str], removed: list[str]
+) -> str:
+    parts: list[str] = []
+    if added:
+        parts.append("added: " + "; ".join(added))
+    if removed:
+        parts.append("removed: " + "; ".join(removed))
+    if parts:
+        return (
+            "skipped pre-push hooks changed since planning ("
+            + "; ".join(parts)
+            + "); create a new plan"
+        )
+    return "skipped pre-push hooks order changed since planning; create a new plan"
+
+
+def _require_skipped_pre_push_hooks_unchanged(
+    expected: list[str], observed: list[str]
+) -> None:
+    added = [hook for hook in observed if hook not in expected]
+    removed = [hook for hook in expected if hook not in observed]
+    if added or removed or observed != expected:
+        raise GraphiteTransportError(
+            _format_skipped_pre_push_hooks_drift_message(added, removed)
+        )
+
+
+def _skipped_hook_names(
+    entries: list[tuple[str, str, str | None]],
+    hooks_directory: Path | None,
+) -> list[str]:
+    """Name the hooks that the per-event switches keep from running.
+
+    A hook file is found by its name and mode and is never opened. A hook
+    defined in Git configuration is named without its command. `entries` are
+    `(scope, key, value)` configuration entries in the order Git read them.
+    """
+    scopes: dict[str, str] = {}
+    events: dict[str, list[str]] = {}
+    switched_off: dict[str, bool] = {}
+    for scope, key, value in entries:
+        if scope == "command" or not key.lower().startswith("hook."):
+            continue
+        name, separator, variable = key[len("hook.") :].rpartition(".")
+        variable = variable.lower()
+        if not separator:
+            continue
+        if variable == "command":
+            scopes[name] = scope
+        elif variable == "event" and value is not None:
+            if value == "":
+                events[name] = []
+            else:
+                events.setdefault(name, []).append(value)
+        elif variable == "enabled":
+            parsed = _parse_git_maybe_bool(value)
+            if parsed is not None:
+                switched_off[name] = not parsed
+    # The user already switched these events off; that omits only their
+    # configured hooks from the notice.
+    already_off = {
+        name
+        for name, is_off in switched_off.items()
+        if is_off and name in DISABLED_HOOK_EVENTS
+    }
+    hooks_dir: Path | None = None
+    if hooks_directory is not None:
+        try:
+            directory_stat = os.stat(hooks_directory)
+        except (FileNotFoundError, NotADirectoryError):
+            hooks_dir = None
+        except OSError as error:
+            reason = _os_error_reason(error)
+            raise GraphiteTransportError(
+                "cannot list skipped Git hooks: hooks directory could not be "
+                f"checked ({reason})"
+            ) from error
+        else:
+            if stat.S_ISDIR(directory_stat.st_mode):
+                hooks_dir = hooks_directory
+    names: list[str] = []
+    for event in DISABLED_HOOK_EVENTS:
+        for name, scope in scopes.items():
+            if (
+                event in already_off
+                or switched_off.get(name)
+                or event not in events.get(name, ())
+            ):
+                continue
+            label = (
+                scope
+                if scope in {"local", "worktree", "global", "system"}
+                else "other"
+            )
+            names.append(
+                f"{event} (configured hook {json.dumps(name)}, {label} configuration)"
+            )
+        if hooks_dir is None:
+            continue
+        # This tool always keeps hook files out through `core.hooksPath`, and
+        # some Git versions still run the file when its event is switched off,
+        # so an executable hook file is named either way.
+        candidate = hooks_dir / event
+        try:
+            file_stat = os.stat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            reason = _os_error_reason(error)
+            raise GraphiteTransportError(
+                f"cannot list skipped Git hooks: {event} hook file could not "
+                f"be checked ({reason})"
+            ) from error
+        if stat.S_ISREG(file_stat.st_mode) and os.access(candidate, os.X_OK):
+            names.append(f"{event} (hook file)")
+    return names
+
+
+def _skipped_pre_push_hooks(root: Path) -> list[str]:
+    try:
+        names = _repository_skipped_hook_names(root)
+    except GraphiteTransportError as error:
+        detail = str(error)
+        if detail.startswith("cannot list skipped Git hooks:"):
+            raise
+        raise GraphiteTransportError(
+            f"cannot list skipped Git hooks: {detail}"
+        ) from error
+    return [name for name in names if name.partition(" ")[0] == "pre-push"]
+
+
+def _repository_skipped_hook_names(root: Path) -> list[str]:
+    # Configured hooks: the names of their command keys, and the values of
+    # their event and enabled keys only. A command value is never requested.
+    entries: list[tuple[str, str, str | None]] = [
+        (scope, key, None)
+        for scope, _origin, key in _config_key_inventory(root, includes=True)
+        if key.lower().startswith("hook.") and key.lower().endswith(".command")
+    ]
+    listed = _run_raw(
+        [
+            "git",
+            "config",
+            "--null",
+            "--show-scope",
+            "--includes",
+            "--get-regexp",
+            r"^hook\..*\.(event|enabled)$",
+        ],
+        cwd=root,
+        allowed=(1,),
+        raw_newlines=True,
+    )
+    fields = listed.stdout.split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 2 != 0:
+        raise GraphiteTransportError("Git hook configuration inventory is malformed")
+    for index in range(0, len(fields), 2):
+        key, separator, value = fields[index + 1].partition("\n")
+        entries.append((fields[index], key, value if separator else None))
+    # Every command points `core.hooksPath` at an empty directory, so the
+    # directory an ordinary Git command would use is looked up apart from it.
+    # The hardened profile refuses any configured hooks directory and derives
+    # the repository's own. The default profile asks Git with the override
+    # left out, which also honors a user-level setting.
+    hardened = _git_config_profile() == "hardened"
+    located = _run_raw(
+        ["git", "rev-parse", "--git-common-dir"]
+        if hardened
+        else ["git", "rev-parse", "--git-path", "hooks"],
+        cwd=root,
+        raw_newlines=True,
+        ordinary_hooks_directory=not hardened,
+    ).stdout.removesuffix("\n")
+    if not located or "\0" in located:
+        raise GraphiteTransportError("Git hooks directory is unavailable")
+    directory = root / located / "hooks" if hardened else root / located
+    return _skipped_hook_names(entries, directory)
+
+
+def _format_skipped_hooks_notice(root: Path) -> str | None:
+    try:
+        names = _repository_skipped_hook_names(root)
+    except GraphiteTransportError:
+        return (
+            "notice: Git hooks are switched off in this repository for this "
+            "run; the hooks that did not run in it could not be listed"
+        )
+    if not names:
+        return None
+    return (
+        "notice: Git hooks switched off in this repository for this run and "
+        "not run in it: " + "; ".join(names)
+    )
+
+
+def skipped_hooks_notice(root: Path | None) -> str | None:
+    """Say which hooks stayed switched off, without running or reading one.
+
+    The notice speaks for this repository only. A repository that receives a
+    push runs its own Git process, which this tool does not configure.
+    """
+    if root is None or not root.is_absolute() or not root.is_dir():
+        return None
+    try:
+        _establish_inert_git_policy(root, report_skipped_hooks=False)
+    except GraphiteTransportError:
+        # The tool refuses this repository as it stands, so it is not
+        # inspected further.
+        return None
+    return _format_skipped_hooks_notice(root)
 
 
 def _strict_command_line(arguments: list[str], root: Path, label: str) -> str:
@@ -1549,6 +2254,7 @@ def build_plan(request: dict[str, Any]) -> dict[str, Any]:
     )
     mutation_inventory["repository_binding"] = repository_binding
     preimages = [_live_preimage(entry, request["repository"]) for entry in candidates]
+    skipped_pre_push_hooks = _skipped_pre_push_hooks(root)
     unsigned = {
         "schema_version": SCHEMA_VERSION,
         "request": request,
@@ -1556,12 +2262,17 @@ def build_plan(request: dict[str, Any]) -> dict[str, Any]:
         "mutation_inventory": mutation_inventory,
         "snapshot": snapshot,
         "preimages": preimages,
+        "skipped_pre_push_hooks": skipped_pre_push_hooks,
     }
     return {**unsigned, "content_sha256": _sha_bytes(_canonical(unsigned))}
 
 
 def _load_plan(path: Path) -> dict[str, Any]:
     plan = _strict_json(path)
+    if "skipped_pre_push_hooks" not in plan:
+        raise GraphiteTransportError(
+            "plan is missing skipped_pre_push_hooks; create a new plan"
+        )
     _exact_keys(
         plan,
         {
@@ -1571,6 +2282,7 @@ def _load_plan(path: Path) -> dict[str, Any]:
             "mutation_inventory",
             "snapshot",
             "preimages",
+            "skipped_pre_push_hooks",
             "content_sha256",
         },
         "plan",
@@ -1582,6 +2294,7 @@ def _load_plan(path: Path) -> dict[str, Any]:
     del unsigned["content_sha256"]
     if not isinstance(supplied, str) or supplied != _sha_bytes(_canonical(unsigned)):
         raise GraphiteTransportError("plan content digest does not match")
+    _validate_skipped_pre_push_hooks(plan["skipped_pre_push_hooks"])
     return plan
 
 
@@ -1841,6 +2554,11 @@ def _handoff_entry(
 
 
 def execute(plan: dict[str, Any], output_path: Path) -> dict[str, Any]:
+    if not isinstance(plan, dict) or "skipped_pre_push_hooks" not in plan:
+        raise GraphiteTransportError(
+            "plan is missing skipped_pre_push_hooks; create a new plan"
+        )
+    _validate_skipped_pre_push_hooks(plan["skipped_pre_push_hooks"])
     receipt_root = prepare_receipt_store()
     root = Path(plan["request"]["repository_root"])
     lock_entries = sorted(
@@ -1866,24 +2584,31 @@ def execute(plan: dict[str, Any], output_path: Path) -> dict[str, Any]:
             )
         rebuilt = build_plan(plan["request"])
         if rebuilt != plan:
+            _require_skipped_pre_push_hooks_unchanged(
+                plan["skipped_pre_push_hooks"],
+                rebuilt["skipped_pre_push_hooks"],
+            )
             raise GraphiteTransportError(
                 "live state or candidate inputs drifted from plan"
             )
         command_error: str | None = None
         try:
-            _run(
-                [
-                    "gt",
-                    "submit",
-                    "--no-stack",
-                    "--draft",
-                    "--no-edit",
-                    "--no-ai",
-                    "--no-interactive",
-                ],
-                cwd=root,
-                timeout=MUTATION_TIMEOUT_SECONDS,
-            )
+            with _expected_submit_pre_push_hooks(plan["skipped_pre_push_hooks"]):
+                _run(
+                    [
+                        "gt",
+                        "submit",
+                        "--no-stack",
+                        "--draft",
+                        "--no-edit",
+                        "--no-ai",
+                        "--no-interactive",
+                    ],
+                    cwd=root,
+                    timeout=MUTATION_TIMEOUT_SECONDS,
+                )
+        except _PreSubmitHookCheckFailed:
+            raise
         except GraphiteTransportError as error:
             command_error = str(error)
         handoffs: list[dict[str, Any]] = []
@@ -2437,17 +3162,23 @@ def main() -> int:
         help="digest retained from execute output, independently of the handoff file",
     )
     args = parser.parse_args()
+    # Emit the skipped-hooks notice once per run immediately after the first
+    # passing Git policy check. `repair` runs no Git or Graphite command.
     try:
         if args.operation == "plan":
-            plan = build_plan(_strict_json(args.request))
-            _write_private_json(args.output, plan)
+            with _report_skipped_hooks_once():
+                request = _strict_json(args.request)
+                plan = build_plan(request)
+                _write_private_json(args.output, plan)
             result = {
                 "status": "ready",
                 "plan_sha256": plan["content_sha256"],
                 "output": str(args.output),
             }
         elif args.operation == "execute":
-            result = execute(_load_plan(args.plan), args.output)
+            with _report_skipped_hooks_once():
+                plan = _load_plan(args.plan)
+                result = execute(plan, args.output)
         else:
             result = repair(
                 _load_handoff(args.handoff), args.output,

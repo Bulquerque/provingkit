@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Tighten Git configuration and hook handling in `graphite`: point every Git and
+  Graphite command at an empty hooks directory, switch hooks off per event with
+  scratch-probe verification, report skipped hooks on standard error only after
+  the first passing configuration check, refuse any valueless
+  `hook.<name>.<key>` declaration across every loaded scope (whatever the key
+  or letter case, including `enabled` and `jobs` under an event's name, with or
+  without a command), refuse any key other than `enabled` or `jobs` under a
+  switched-off hook event's name (matched case-insensitively, including
+  `hook.<event>.parallel`, worktree config, and included global/system files)
+  before probing while keeping other hook names with a valued `.parallel`
+  allowed, and handle valueless keys when digesting effective configuration.
+- Read `hook.<name>.enabled` and `hook.<event>.enabled` with Git's boolean
+  rules when listing skipped hooks (treating in-range `0b` numbers as on so
+  hooks are never under-reported across C libraries), leaving out configured
+  hooks that the configuration already switches off while always naming
+  executable hook files even when their event is switched off. In `graphite`,
+  state what `submit_draft_stack.py` skips (hooks and Git LFS uploads), when to
+  run a `pre-push` check by hand, and when to stop and ask the operator.
+- Record skipped `pre-push` hooks in `skipped_pre_push_hooks` on Graphite
+  submission plans, stop planning when hooks cannot be listed, refuse plans
+  without that field or with an invalid list, and re-check the list during
+  `execute` both when rebuilding the plan and just before `gt submit` so
+  submission stops without writing a handoff if a pre-submit Git configuration
+  policy check fails or `pre-push` hooks were added, removed, or could not be
+  listed.
+
 ## 0.1.0-alpha.8
 
 - Add `configuring-repositories` for GitHub repository creation, assessment,

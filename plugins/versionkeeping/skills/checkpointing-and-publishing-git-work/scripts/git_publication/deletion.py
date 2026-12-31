@@ -18,6 +18,7 @@ from .adapter import (
     _config_digest,
     _endpoint,
     _guard_repository,
+    _is_valid_skipped_pre_push_hooks,
     _object_format,
     _probe_ref,
     _run_endpoint,
@@ -43,6 +44,7 @@ DELETION_PLAN_KEYS = {
     "reasons",
     "destination",
     "target",
+    "skipped_pre_push_hooks",
     "deletion",
     "postchecks",
 }
@@ -238,7 +240,12 @@ def _bind_deletion_request_object_format(
         )
 
 
-def _base_plan(request: RemoteRefDeletionRequest, destination: dict | None) -> dict:
+def _base_plan(
+    request: RemoteRefDeletionRequest,
+    destination: dict | None,
+    *,
+    skipped_pre_push_hooks: list[str] | None = None,
+) -> dict:
     public_destination = (
         None
         if destination is None
@@ -252,6 +259,9 @@ def _base_plan(request: RemoteRefDeletionRequest, destination: dict | None) -> d
         "reasons": [],
         "destination": public_destination,
         "target": {"present": None, "sha": None},
+        "skipped_pre_push_hooks": (
+            None if skipped_pre_push_hooks is None else list(skipped_pre_push_hooks)
+        ),
         "deletion": None,
         "postchecks": [],
     }
@@ -282,7 +292,14 @@ def plan_remote_ref_deletion(path: Path, raw_request: Any) -> dict:
             target_sha = _probe_ref(
                 repo, destination["_endpoint"], request.ref, object_format
             )
-            plan = _base_plan(request, destination)
+            skipped_pre_push_hooks = repo.skipped_pre_push_hooks(
+                destination["_endpoint"]
+            )
+            plan = _base_plan(
+                request,
+                destination,
+                skipped_pre_push_hooks=skipped_pre_push_hooks,
+            )
             plan["target"] = {
                 "present": target_sha is not None,
                 "sha": target_sha,
@@ -373,8 +390,13 @@ def _require_sha(value: Any, field: str) -> None:
 
 def validate_ready_deletion_plan(raw: Any) -> tuple[dict, RemoteRefDeletionRequest]:
     """Validate a ready remote-ref deletion plan before any repository access."""
+    _require(isinstance(raw, dict), "deletion plan fields differ")
     _require(
-        isinstance(raw, dict) and set(raw) == DELETION_PLAN_KEYS,
+        "skipped_pre_push_hooks" in raw,
+        "deletion plan is missing skipped_pre_push_hooks; create a new plan",
+    )
+    _require(
+        set(raw) == DELETION_PLAN_KEYS,
         "deletion plan fields differ",
     )
     _require(
@@ -417,6 +439,10 @@ def validate_ready_deletion_plan(raw: Any) -> tuple[dict, RemoteRefDeletionReque
     _require(
         target == {"present": True, "sha": request.expected_target_sha},
         "deletion target must be the exact expected SHA",
+    )
+    _require(
+        _is_valid_skipped_pre_push_hooks(raw["skipped_pre_push_hooks"]),
+        "skipped_pre_push_hooks must be a list of distinct strings",
     )
     deletion = raw["deletion"]
     _require(
@@ -550,22 +576,35 @@ def execute_remote_ref_deletion(
                     observed_sha=observed_target,
                     ref=request.ref,
                 )
+
+            def mark_deletion_attempted() -> None:
+                nonlocal deletion_attempted
+                deletion_attempted = True
+
             deletion = plan["deletion"]
-            deletion_attempted = True
-            result = _run_endpoint(
-                repo,
-                endpoint,
-                [
-                    "-c",
-                    "push.followTags=false",
-                    "-c",
-                    "push.recurseSubmodules=check",
-                    "push",
-                    *deletion["options"],
-                    deletion["lease"],
-                ],
-                [deletion["refspec"]],
-            )
+            try:
+                result = _run_endpoint(
+                    repo,
+                    endpoint,
+                    [
+                        "-c",
+                        "push.followTags=false",
+                        "-c",
+                        "push.recurseSubmodules=check",
+                        "push",
+                        *deletion["options"],
+                        deletion["lease"],
+                    ],
+                    [deletion["refspec"]],
+                    expected_pre_push_hooks=plan["skipped_pre_push_hooks"],
+                    on_command_start=mark_deletion_attempted,
+                )
+            except PolicyGate:
+                raise
+            except Exception as error:
+                if deletion_attempted:
+                    raise
+                raise RuntimeError(type(error).__name__) from None
             if result.returncode != 0:
                 raise PolicyGate("DELETION_PUSH_FAILED", returncode=result.returncode)
             observed_after = _probe_ref(repo, endpoint, request.ref, object_format)
